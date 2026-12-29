@@ -39,7 +39,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
 endif()
 add_subdirectory(${JUCE_SOURCE_DIR} ${CMAKE_BINARY_DIR}/deps/JUCE EXCLUDE_FROM_ALL)
 if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
-    set(aw_plist "<plist version=\"1.0\"><dict><key>NSLocalNetworkUsageDescription</key><string>AudioWire finds your PC on this Wi-Fi.</string><key>NSBonjourServices</key><array><string>_audiowire._udp</string></array><key>UIBackgroundModes</key><array><string>audio</string></array><key>CFBundleURLTypes</key><array><dict><key>CFBundleURLSchemes</key><array><string>audiowire</string></array></dict></array></dict></plist>")
+    set(aw_plist "<plist version=\"1.0\"><dict><key>NSLocalNetworkUsageDescription</key><string>AudioWire finds your PC on this Wi-Fi.</string><key>NSBonjourServices</key><array><string>_audiowire._udp</string></array><key>UIBackgroundModes</key><array><string>audio</string></array><key>CFBundleURLTypes</key><array><dict><key>CFBundleURLSchemes</key><array><string>audiowire</string></array></dict></array><key>UIApplicationSceneManifest</key><dict><key>UIApplicationSupportsMultipleScenes</key><false/><key>UISceneConfigurations</key><dict><key>UIWindowSceneSessionRoleApplication</key><array><dict><key>UISceneConfigurationName</key><string>Default Configuration</string><key>UISceneDelegateClassName</key><string>JuceSceneDelegate</string></dict></array></dict></dict></dict></plist>")
 endif()
 set(AUDIOWIRE_BUNDLE_ID "ai.rlab.audiowire" CACHE STRING "iOS bundle identifier")
 juce_add_gui_app(AudioWire COMPANY_NAME "AudioWire contributors"
