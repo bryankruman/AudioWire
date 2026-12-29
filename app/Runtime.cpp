@@ -841,7 +841,7 @@ void Runtime::run() {
             }
         }
         publish();
-        wait(2);
+        wait(session_.state() == State::connected ? 1 : 5);
     }
     teardown(false);
 }

@@ -12,11 +12,18 @@ SHORT samples[AW_RING_SAMPLES]{};
 ULONG readPosition = 0, writePosition = 0, queued = 0;
 ULONGLONG underruns = 0, overruns = 0;
 LONG owned = 0;
+bool primed = false;
+SHORT lastSample = 0;
+constexpr ULONG kTargetMin = 960;   // 20 ms pre-buffer before streaming
+constexpr ULONG kTargetTrim = 1920; // 40 ms target when trimming excess buffered audio
+constexpr ULONG kMaxQueued = 2880;  // 60 ms cap prevents 200 ms stale backlog
 const GUID deviceClass = {0x8a509e6c, 0x42e1, 0x4b19, {0x9e, 0xcb, 0x74, 0xb1, 0x63, 0x14, 0x31, 0x51}};
 void reset() {
     KIRQL old;
     KeAcquireSpinLock(&lock, &old);
     readPosition = writePosition = queued = 0;
+    primed = false;
+    lastSample = 0;
     RtlZeroMemory(samples, sizeof(samples));
     KeReleaseSpinLock(&lock, old);
 }
@@ -69,6 +76,13 @@ NTSTATUS dispatch(PDEVICE_OBJECT object, PIRP irp) {
                 writePosition = (writePosition + 1) % AW_RING_SAMPLES;
             }
             queued += block->count;
+            if (queued > kMaxQueued) {
+                const ULONG drop = queued - kTargetTrim;
+                readPosition = (readPosition + drop) % AW_RING_SAMPLES;
+                queued -= drop;
+                if (primed)
+                    ++overruns;
+            }
             KeReleaseSpinLock(&lock, old);
             return complete(irp, STATUS_SUCCESS);
         }
@@ -138,15 +152,41 @@ void AwFeedRead(PUCHAR output, ULONG bytes, PWAVEFORMATEXTENSIBLE format) {
         return;
     KIRQL old;
     KeAcquireSpinLock(&lock, &old);
+    const ULONG frames = bytes / block;
+    if (!primed) {
+        if (queued < kTargetMin) {
+            KeReleaseSpinLock(&lock, old);
+            return;
+        }
+        primed = true;
+    }
     bool missed = false;
-    for (ULONG frame = 0; frame < bytes / block; ++frame) {
+    ULONG fadeStartFrame = 0;
+    SHORT fadeFrom = 0;
+    ULONG fadeLen = 0;
+    for (ULONG frame = 0; frame < frames; ++frame) {
         SHORT value = 0;
         if (queued) {
             value = samples[readPosition];
             readPosition = (readPosition + 1) % AW_RING_SAMPLES;
             --queued;
-        } else
-            missed = true;
+            lastSample = value;
+        } else {
+            if (!missed) {
+                missed = true;
+                fadeStartFrame = frame;
+                fadeFrom = lastSample;
+                const ULONG remaining = frames - frame;
+                fadeLen = remaining < 32 ? remaining : 32;
+                lastSample = 0;
+            }
+            const ULONG k = frame - fadeStartFrame;
+            if (fadeFrom != 0 && fadeLen > 0 && k < fadeLen) {
+                value = static_cast<SHORT>(
+                    (static_cast<LONG>(fadeFrom) * static_cast<LONG>(fadeLen - 1 - k)) /
+                    static_cast<LONG>(fadeLen));
+            }
+        }
         for (ULONG ch = 0; ch < channels; ++ch) {
             auto target = output + frame * block + ch * width;
             if (width == 2)
@@ -158,7 +198,9 @@ void AwFeedRead(PUCHAR output, ULONG bytes, PWAVEFORMATEXTENSIBLE format) {
             }
         }
     }
-    if (missed)
+    if (missed) {
+        primed = false;
         ++underruns;
+    }
     KeReleaseSpinLock(&lock, old);
 }

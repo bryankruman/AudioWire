@@ -7,6 +7,7 @@
 #include <audioclient.h>
 #include <avrt.h>
 #include <cmath>
+#include <mmsystem.h>
 #include <propkeydef.h>
 #include <functiondiscoverykeys_devpkey.h>
 #include <iostream>
@@ -55,6 +56,26 @@ ComPtr<IMMDevice> find(IMMDeviceEnumerator* enumerator, EDataFlow flow, const st
     }
     return result;
 }
+ComPtr<IMMDevice> findAudioWire(IMMDeviceEnumerator* enumerator, EDataFlow flow) {
+    if (flow == eRender) {
+        for (const char* pattern : {"AudioWire Speaker", "Speakers (AudioWire)", "AudioWire"})
+            if (auto d = find(enumerator, eRender, pattern))
+                return d;
+        return {};
+    }
+    for (const char* pattern : {"AudioWire Microphone", "Microphone Array (AudioWire)", "AudioWire"})
+        if (auto d = find(enumerator, eCapture, pattern))
+            return d;
+    return {};
+}
+struct TimerResolution {
+    bool active = false;
+    TimerResolution() : active(timeBeginPeriod(1) == TIMERR_NOERROR) {}
+    ~TimerResolution() {
+        if (active)
+            timeEndPeriod(1);
+    }
+};
 bool isVbCableEndpoint(const std::string& deviceName) {
     return deviceName.find("CABLE Input") != std::string::npos ||
            deviceName.find("VB-Audio Virtual Cable") != std::string::npos ||
@@ -116,6 +137,12 @@ class WinAudioBridge final : public AudioPlatform {
         captureReady_ = false;
         captureError_.clear();
         hasMic_ = false;
+        speakerUnderruns_ = 0;
+        speakerOverruns_ = 0;
+        driverQueued_ = 0;
+        driverUnderruns_ = 0;
+        driverOverruns_ = 0;
+        driverActive_ = false;
         options_ = options;
         callback_ = std::move(cb);
         running_ = true;
@@ -141,7 +168,17 @@ class WinAudioBridge final : public AudioPlatform {
     }
     std::string status() const override {
         std::lock_guard<std::mutex> l(mutex_);
-        return captureError_.empty() ? status_ : captureError_;
+        if (!captureError_.empty())
+            return captureError_;
+        if (!driverActive_.load())
+            return status_;
+        const auto spkMs = static_cast<unsigned>((speaker_[0].available() * 1000) / 48000);
+        const auto micMs = static_cast<unsigned>((driverQueued_.load() * 1000) / AW_SAMPLE_RATE);
+        return status_ + " (speaker ring: " + std::to_string(spkMs) + " ms, " +
+               std::to_string(speakerUnderruns_.load()) + " underruns, " +
+               std::to_string(speakerOverruns_.load()) + " overruns; mic driver: " + std::to_string(micMs) +
+               " ms queued, " + std::to_string(driverUnderruns_.load()) + " underruns, " +
+               std::to_string(driverOverruns_.load()) + " overruns)";
     }
     std::string route() const override {
         return "Your connected iPhone";
@@ -172,12 +209,24 @@ class WinAudioBridge final : public AudioPlatform {
     }
     bool useAsDefault(bool enabled) override {
         std::lock_guard<std::mutex> l(mutex_);
+        const auto initialized = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        if (enabled && (speakerId_.empty() || micId_.empty())) {
+            ComPtr<IMMDeviceEnumerator> enumerator;
+            if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                           IID_PPV_ARGS(&enumerator)))) {
+                if (auto spk = findAudioWire(enumerator.Get(), eRender))
+                    speakerId_ = identity(spk.Get());
+                if (auto mic = findAudioWire(enumerator.Get(), eCapture))
+                    micId_ = identity(mic.Get());
+            }
+        }
         if (enabled && speakerId_.empty()) {
+            if (SUCCEEDED(initialized))
+                CoUninitialize();
             status_ = "Install the AudioWire audio driver before selecting it for all PC sound.";
             return false;
         }
         std::string error;
-        const auto initialized = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         const bool ok = switchDefaultAudio(speakerId_, micId_, !enabled, error);
         if (SUCCEEDED(initialized))
             CoUninitialize();
@@ -196,6 +245,8 @@ class WinAudioBridge final : public AudioPlatform {
         captureError_ = std::move(s);
     }
     void capture() {
+        DWORD task = 0;
+        HANDLE scheduling = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task);
         const auto initialized = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         while (running_) {
             ComPtr<IMMDeviceEnumerator> enumerator;
@@ -207,22 +258,20 @@ class WinAudioBridge final : public AudioPlatform {
                 captureReport("Windows audio is unavailable. Open Windows Sound settings.");
                 break;
             }
+            if (auto awSpeaker = findAudioWire(enumerator.Get(), eRender)) {
+                std::lock_guard<std::mutex> l(mutex_);
+                speakerId_ = identity(awSpeaker.Get());
+            }
             bool followingDefault = false;
             if (options_.captureDevice.empty()) {
-                device = find(enumerator.Get(), eRender, "AudioWire Speaker");
-                if (device) {
-                    std::lock_guard<std::mutex> l(mutex_);
-                    speakerId_ = identity(device.Get());
-                } else {
+                device = findAudioWire(enumerator.Get(), eRender);
+                if (!device) {
                     enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device);
                     followingDefault = true;
                 }
             } else {
                 device = find(enumerator.Get(), eRender, options_.captureDevice);
-                if (device && name(device.Get()).find("AudioWire Speaker") != std::string::npos) {
-                    std::lock_guard<std::mutex> l(mutex_);
-                    speakerId_ = identity(device.Get());
-                } else if (!device) {
+                if (!device) {
                     enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device);
                     followingDefault = true;
                 }
@@ -255,10 +304,32 @@ class WinAudioBridge final : public AudioPlatform {
                  IsEqualGUID(reinterpret_cast<WAVEFORMATEXTENSIBLE*>(format)->SubFormat, floatSubtype));
             const auto bits = format->wBitsPerSample, channels = format->nChannels;
             const double ratio = format->nSamplesPerSec / 48000.0;
-            auto hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 200000, 0,
-                                         format, nullptr);
+            HANDLE wakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            bool eventDriven = false;
+            HRESULT hr = E_FAIL;
+            if (wakeEvent) {
+                hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED,
+                                        AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 200000,
+                                        0, format, nullptr);
+                if (SUCCEEDED(hr) && SUCCEEDED(client->SetEventHandle(wakeEvent)))
+                    eventDriven = true;
+                else {
+                    CloseHandle(wakeEvent);
+                    wakeEvent = nullptr;
+                    client.Reset();
+                    if (SUCCEEDED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
+                                                   reinterpret_cast<void**>(client.GetAddressOf()))))
+                        hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 200000, 0,
+                                                format, nullptr);
+                }
+            } else {
+                hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 200000, 0, format,
+                                        nullptr);
+            }
             CoTaskMemFree(format);
             if (FAILED(hr) || FAILED(client->GetService(IID_PPV_ARGS(&reader))) || FAILED(client->Start())) {
+                if (wakeEvent)
+                    CloseHandle(wakeEvent);
                 captureReport("PC sound could not start. Check Windows Sound settings.");
                 juce::Thread::sleep(500);
                 continue;
@@ -269,10 +340,11 @@ class WinAudioBridge final : public AudioPlatform {
             std::array<float, 16384> raw[2];
             std::array<float, 16384> converted[2];
             bool healthy = true;
-            int defaultCheckTicks = 0;
+            auto lastDefaultCheck = std::chrono::steady_clock::now();
             while (running_ && healthy) {
-                if (followingDefault && ++defaultCheckTicks >= 500) {
-                    defaultCheckTicks = 0;
+                const auto now = std::chrono::steady_clock::now();
+                if (followingDefault && now - lastDefaultCheck >= std::chrono::seconds(1)) {
+                    lastDefaultCheck = now;
                     ComPtr<IMMDevice> currentDefault;
                     if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &currentDefault)) &&
                         currentDefault && identity(currentDefault.Get()) != activeCaptureId) {
@@ -328,15 +400,23 @@ class WinAudioBridge final : public AudioPlatform {
                         break;
                     }
                 }
-                juce::Thread::sleep(2);
+                if (eventDriven && wakeEvent)
+                    WaitForSingleObject(wakeEvent, 10);
+                else
+                    Sleep(2);
             }
             captureReady_ = false;
             client->Stop();
+            if (wakeEvent)
+                CloseHandle(wakeEvent);
         }
+        if (scheduling)
+            AvRevertMmThreadCharacteristics(scheduling);
         if (SUCCEEDED(initialized))
             CoUninitialize();
     }
     void clock() {
+        TimerResolution timerRes;
         DWORD task = 0;
         HANDLE scheduling = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task);
         HANDLE timer =
@@ -381,8 +461,11 @@ class WinAudioBridge final : public AudioPlatform {
         CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator));
         if (enumerator) {
             cable = findVbCable(enumerator.Get());
-            auto mic = find(enumerator.Get(), eCapture, "AudioWire Microphone");
-            if (mic) {
+            if (auto spk = findAudioWire(enumerator.Get(), eRender)) {
+                std::lock_guard<std::mutex> l(mutex_);
+                speakerId_ = identity(spk.Get());
+            }
+            if (auto mic = findAudioWire(enumerator.Get(), eCapture)) {
                 std::lock_guard<std::mutex> l(mutex_);
                 micId_ = identity(mic.Get());
             }
@@ -399,6 +482,11 @@ class WinAudioBridge final : public AudioPlatform {
         float* output[] = {mic.data()};
         auto deadline = std::chrono::steady_clock::now();
         int retry = 0;
+        int statsTick = 0;
+        bool speakerPrimed = false;
+        int emptySpeakerTicks = 0;
+        constexpr std::size_t kSpeakerTarget = 960; // 20 ms jitter cushion
+        constexpr std::size_t kSpeakerMax = 2400;   // 50 ms drift cap
         while (running_) {
             if (options_.feedMicrophone && driver == INVALID_HANDLE_VALUE && retry++ % 100 == 0) {
                 driver = CreateFileW(AW_DEVICE_PATH, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
@@ -408,6 +496,7 @@ class WinAudioBridge final : public AudioPlatform {
                     if (cable)
                         openOutput(cable.Get(), cableClient, cableWriter);
                 }
+                driverActive_.store(driver != INVALID_HANDLE_VALUE);
                 cableActive_.store(driver == INVALID_HANDLE_VALUE && cableWriter != nullptr);
                 hasMic_ = driver != INVALID_HANDLE_VALUE || cableWriter != nullptr;
                 report(driver != INVALID_HANDLE_VALUE ? "AudioWire audio devices ready"
@@ -415,8 +504,43 @@ class WinAudioBridge final : public AudioPlatform {
                                      : "Speaker mode works. Install the AudioWire audio driver to use your "
                                        "iPhone microphone.");
             }
-            speaker_[0].read(l.data(), 480);
-            speaker_[1].read(r.data(), 480);
+            l.fill(0.0f);
+            r.fill(0.0f);
+            const std::size_t avail = std::min(speaker_[0].available(), speaker_[1].available());
+            if (!speakerPrimed) {
+                if (avail >= kSpeakerTarget) {
+                    speakerPrimed = true;
+                    emptySpeakerTicks = 0;
+                }
+            }
+            if (speakerPrimed) {
+                if (avail > kSpeakerMax) {
+                    const std::size_t drop = avail - kSpeakerTarget;
+                    speaker_[0].discard(drop);
+                    speaker_[1].discard(drop);
+                    speakerOverruns_.fetch_add(1, std::memory_order_relaxed);
+                }
+                const std::size_t readyNow = std::min(speaker_[0].available(), speaker_[1].available());
+                if (readyNow >= 480) {
+                    speaker_[0].read(l.data(), 480);
+                    speaker_[1].read(r.data(), 480);
+                    emptySpeakerTicks = 0;
+                } else if (readyNow > 0) {
+                    speaker_[0].read(l.data(), readyNow);
+                    speaker_[1].read(r.data(), readyNow);
+                    const std::size_t fade = std::min<std::size_t>(readyNow, 16);
+                    for (std::size_t i = 0; i < fade; ++i) {
+                        const float gain = static_cast<float>(fade - 1 - i) / static_cast<float>(fade);
+                        l[readyNow - fade + i] *= gain;
+                        r[readyNow - fade + i] *= gain;
+                    }
+                    speakerUnderruns_.fetch_add(1, std::memory_order_relaxed);
+                    speakerPrimed = false;
+                    emptySpeakerTicks = 0;
+                } else if (++emptySpeakerTicks >= 3) {
+                    speakerPrimed = false;
+                }
+            }
             callback_(input, output, 480);
             if (driver != INVALID_HANDLE_VALUE) {
                 AW_AUDIO_BLOCK block{};
@@ -429,7 +553,19 @@ class WinAudioBridge final : public AudioPlatform {
                                      nullptr)) {
                     CloseHandle(driver);
                     driver = INVALID_HANDLE_VALUE;
+                    driverActive_.store(false);
                     hasMic_ = cableWriter != nullptr;
+                } else if (++statsTick >= 10) {
+                    statsTick = 0;
+                    AW_STATS stats{};
+                    DWORD statsBytes = 0;
+                    if (DeviceIoControl(driver, IOCTL_AUDIOWIRE_STATS, nullptr, 0, &stats, sizeof(stats),
+                                        &statsBytes, nullptr) &&
+                        statsBytes == sizeof(stats)) {
+                        driverQueued_.store(stats.queued, std::memory_order_relaxed);
+                        driverUnderruns_.store(stats.underruns, std::memory_order_relaxed);
+                        driverOverruns_.store(stats.overruns, std::memory_order_relaxed);
+                    }
                 }
             } else
                 writeOutput(cableClient, cableWriter, mic.data(), nullptr, nullptr);
@@ -468,7 +604,10 @@ class WinAudioBridge final : public AudioPlatform {
     }
     AudioOptions options_;
     AudioCallback callback_;
-    std::atomic<bool> running_{false}, hasMic_{false}, captureReady_{false}, cableActive_{false};
+    std::atomic<bool> running_{false}, hasMic_{false}, captureReady_{false}, cableActive_{false},
+        driverActive_{false};
+    std::atomic<std::uint64_t> speakerUnderruns_{0}, speakerOverruns_{0}, driverUnderruns_{0}, driverOverruns_{0};
+    std::atomic<std::uint32_t> driverQueued_{0};
     std::thread captureThread_, clockThread_;
     AudioRing<48000> speaker_[2];
     mutable std::mutex mutex_;

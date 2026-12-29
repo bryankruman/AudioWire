@@ -290,9 +290,9 @@ MfgName      = "AudioWire contributors"
 
 MsCopyRight  = "AudioWire contributors"
 
-AUDIOWIRE_SA.DeviceDesc="AudioWire Speaker"
+AUDIOWIRE_SA.DeviceDesc="AudioWire"
 
-audiowire.SvcDesc="AudioWire Speaker"
+audiowire.SvcDesc="AudioWire"
 
 ;; friendly names
 
