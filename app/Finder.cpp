@@ -107,7 +107,7 @@ void Finder::run() {
         for (const auto& entry : seen_)
             hosts.push_back(entry.second.device.host);
         const auto plan = planSearch(own, hosts);
-        ask(*socket, plan.near);
+        ask(*socket, plan.nearby);
         receive(*socket, 1200);
         if (seen_.empty() && wide < maxWideSearches && (wide == 0 || now() - wideAt > 45000)) {
             ask(*socket, plan.wide);

@@ -17,10 +17,10 @@ std::optional<Device> readProbeReply(const void* data, std::size_t size, const s
 std::optional<std::uint32_t> parseIpv4(const std::string& text);
 std::string formatIpv4(std::uint32_t address);
 bool privateIpv4(std::uint32_t address);
-// /24 networks to ask, as their .0 address. "near" is the phone's own network, networks where a paired PC
+// /24 networks to ask, as their .0 address. "nearby" is the phone's own network, networks where a paired PC
 // was seen, and the two most common home ranges; "wide" adds other ranges home routers use.
 struct SearchPlan {
-    std::vector<std::uint32_t> near, wide;
+    std::vector<std::uint32_t> nearby, wide;
 };
 SearchPlan planSearch(const std::vector<std::string>& ownAddresses, const std::vector<std::string>& pcHosts);
 } // namespace aw

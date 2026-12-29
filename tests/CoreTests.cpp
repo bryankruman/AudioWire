@@ -279,15 +279,15 @@ void probeTests() {
     };
     // Phone on a Wi-Fi network, PC on a separate wired one.
     auto plan = planSearch({"10.0.7.20"}, {});
-    check(has(plan.near, "10.0.7.0") && has(plan.near, "192.168.1.0") && has(plan.near, "192.168.0.0"),
+    check(has(plan.nearby, "10.0.7.0") && has(plan.nearby, "192.168.1.0") && has(plan.nearby, "192.168.0.0"),
           "search covers own and common networks");
     check(!has(plan.wide, "10.0.7.0") && has(plan.wide, "10.0.1.0") && has(plan.wide, "192.168.86.0"),
           "wide search adds networks once");
     plan = planSearch({"192.168.1.5"}, {"172.16.9.4", "192.168.1.20", "8.8.8.8", "pc.local"});
-    check(plan.near.front() == *parseIpv4("172.16.9.0") && has(plan.near, "192.168.1.0") &&
-              !std::count(plan.near.begin(), plan.near.end(), *parseIpv4("8.8.8.0")),
+    check(plan.nearby.front() == *parseIpv4("172.16.9.0") && has(plan.nearby, "192.168.1.0") &&
+              !std::count(plan.nearby.begin(), plan.nearby.end(), *parseIpv4("8.8.8.0")),
           "paired PC network first, public addresses never");
-    check(planSearch({}, {"192.168.1.20"}).near.empty() && planSearch({"8.8.8.8"}, {}).near.empty(),
+    check(planSearch({}, {"192.168.1.20"}).nearby.empty() && planSearch({"8.8.8.8"}, {}).nearby.empty(),
           "no search away from a private network");
 }
 int main() {

@@ -74,7 +74,7 @@ bool privateIpv4(std::uint32_t a) {
 SearchPlan planSearch(const std::vector<std::string>& ownAddresses, const std::vector<std::string>& pcHosts) {
     SearchPlan plan;
     auto known = [&](std::uint32_t n) {
-        return std::count(plan.near.begin(), plan.near.end(), n) ||
+        return std::count(plan.nearby.begin(), plan.nearby.end(), n) ||
                std::count(plan.wide.begin(), plan.wide.end(), n);
     };
     auto add = [&](std::vector<std::uint32_t>& list, std::uint32_t address) {
@@ -86,13 +86,13 @@ SearchPlan planSearch(const std::vector<std::string>& ownAddresses, const std::v
     for (const auto* list : {&pcHosts, &ownAddresses})
         for (const auto& text : *list)
             if (const auto ip = parseIpv4(text)) {
-                add(plan.near, *ip);
+                add(plan.nearby, *ip);
                 onPrivateNetwork = onPrivateNetwork || (list == &ownAddresses && privateIpv4(*ip));
             }
     if (!onPrivateNetwork) // A public or cellular network has no home PC to look for.
         return {};
     for (const char* common : {"192.168.1.0", "192.168.0.0"})
-        add(plan.near, *parseIpv4(common));
+        add(plan.nearby, *parseIpv4(common));
     // A home split into several networks usually numbers them close together.
     for (const auto& text : ownAddresses)
         if (const auto ip = parseIpv4(text))
