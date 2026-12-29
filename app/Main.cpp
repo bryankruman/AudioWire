@@ -236,32 +236,54 @@ class App final : public juce::JUCEApplication, private juce::Timer {
 #if JUCE_IOS
         if (permissionPending_)
             return;
-        if (records(own.mode) &&
-            !juce::RuntimePermissions::isGranted(juce::RuntimePermissions::recordAudio)) {
-            if (s.state != State::connected)
-                return;
-            permissionPending_ = true;
-            auto safe = juce::Component::SafePointer<juce::Component>(window_.get());
-            juce::RuntimePermissions::request(juce::RuntimePermissions::recordAudio, [this,
-                                                                                      safe](bool granted) {
-                if (!safe)
+        if (!records(own.mode)) {
+            permissionPromptedDenied_ = false;
+        } else {
+            const auto perm = microphonePermissionStatus();
+            if (perm != MicPermission::granted) {
+                if (s.state != State::connected)
                     return;
-                permissionPending_ = false;
-                if (!granted) {
+                auto handleDenied = [this] {
                     auto settings = runtime_->settings();
                     settings.mode = settings.audio.mode = Mode::speaker;
                     runtime_->updateSettings(settings);
-                    juce::AlertWindow::showOkCancelBox(juce::AlertWindow::InfoIcon, "Microphone access",
-                                                       "Speaker mode still works. Enable AudioWire "
-                                                       "microphone access in iPhone Settings to use calls.",
-                                                       "Open Settings", "Keep speaker mode", nullptr,
-                                                       juce::ModalCallbackFunction::create([](int result) {
-                                                           if (result)
-                                                               openPermissionSettings();
-                                                       }));
+                    juce::AlertWindow::showOkCancelBox(
+                        juce::AlertWindow::InfoIcon, "Microphone access",
+                        "Speaker mode still works. Enable AudioWire microphone access in iPhone Settings "
+                        "to use calls.",
+                        "Open Settings", "Keep speaker mode", nullptr,
+                        juce::ModalCallbackFunction::create([](int result) {
+                            if (result)
+                                openPermissionSettings();
+                        }));
+                };
+                if (perm == MicPermission::denied) {
+                    if (!permissionPromptedDenied_) {
+                        permissionPromptedDenied_ = true;
+                        handleDenied();
+                    }
+                    return;
                 }
-            });
-            return;
+                permissionPending_ = true;
+                auto safe = juce::Component::SafePointer<juce::Component>(window_.get());
+                requestMicrophonePermission([this, safe, handleDenied](bool granted) {
+                    if (!safe)
+                        return;
+                    permissionPending_ = false;
+                    if (granted) {
+                        permissionPromptedDenied_ = false;
+                        audioOptions_ = runtime_->settings().audio;
+                        if (audioStarted_)
+                            audio_->stop();
+                        startAudio();
+                    } else {
+                        permissionPromptedDenied_ = true;
+                        handleDenied();
+                    }
+                });
+                return;
+            }
+            permissionPromptedDenied_ = false;
         }
 #endif
         if (!audioStarted_ && s.state == State::connected) {
@@ -270,13 +292,13 @@ class App final : public juce::JUCEApplication, private juce::Timer {
         }
         const auto& desired = own.audio;
 #if JUCE_IOS
-        const bool needsRestart = desired.mode != audioOptions_.mode || desired.mix != audioOptions_.mix ||
-                                  desired.aec != audioOptions_.aec ||
+        const bool needsRestart = audio_->needsRestart() || desired.mode != audioOptions_.mode ||
+                                  desired.mix != audioOptions_.mix || desired.aec != audioOptions_.aec ||
                                   desired.force44100 != audioOptions_.force44100 ||
                                   desired.background != audioOptions_.background;
 #else
-        const bool needsRestart =
-            desired.mirror != audioOptions_.mirror || desired.captureDevice != audioOptions_.captureDevice;
+        const bool needsRestart = audio_->needsRestart() || desired.mirror != audioOptions_.mirror ||
+                                  desired.captureDevice != audioOptions_.captureDevice;
 #endif
         if (audioStarted_ && needsRestart) {
             audioOptions_ = desired;
@@ -339,7 +361,7 @@ class App final : public juce::JUCEApplication, private juce::Timer {
     bool connectedBefore_ = false;
     double audioRetryAfter_ = 0;
     AudioOptions audioOptions_;
-    bool permissionPending_ = false;
+    bool permissionPending_ = false, permissionPromptedDenied_ = false;
     bool audioStarted_ = false, lowPower_ = false, lastInterrupted_ = false;
     Quality qualityBeforeLowPower_ = Quality::balanced;
     std::string lastRoute_;

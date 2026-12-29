@@ -30,7 +30,7 @@ class Transport {
     aoo::isource::pointer source_;
     aoo::isink::pointer sink_;
     Role role_;
-    int channels_, rate_;
+    int channels_, rate_, maxFrames_;
     std::function<void(const char*, int)> send_;
     std::atomic<std::uint64_t> lost_{0};
     std::atomic<int> buffer_{20};

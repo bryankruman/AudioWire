@@ -148,6 +148,8 @@ class WinAudioBridge final : public AudioPlatform {
                     ComPtr<IMMDevice> d;
                     devices->Item(i, &d);
                     auto n = name(d.Get());
+                    if (n.find("CABLE Input") != std::string::npos)
+                        continue;
                     result.push_back({n, n, "", 0});
                 }
             }
@@ -193,18 +195,39 @@ class WinAudioBridge final : public AudioPlatform {
                 captureReport("Windows audio is unavailable. Open Windows Sound settings.");
                 break;
             }
-            device = options_.captureDevice.empty() ? find(enumerator.Get(), eRender, "AudioWire Speaker")
-                                                    : find(enumerator.Get(), eRender, options_.captureDevice);
-            if (device && name(device.Get()).find("AudioWire Speaker") != std::string::npos) {
-                std::lock_guard<std::mutex> l(mutex_);
-                speakerId_ = identity(device.Get());
-            } else
-                enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device);
+            bool followingDefault = false;
+            if (options_.captureDevice.empty()) {
+                device = find(enumerator.Get(), eRender, "AudioWire Speaker");
+                if (device) {
+                    std::lock_guard<std::mutex> l(mutex_);
+                    speakerId_ = identity(device.Get());
+                } else {
+                    enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device);
+                    followingDefault = true;
+                }
+            } else {
+                device = find(enumerator.Get(), eRender, options_.captureDevice);
+                if (device && name(device.Get()).find("AudioWire Speaker") != std::string::npos) {
+                    std::lock_guard<std::mutex> l(mutex_);
+                    speakerId_ = identity(device.Get());
+                } else if (!device) {
+                    enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device);
+                    followingDefault = true;
+                }
+            }
             if (!device) {
                 captureReport("No PC speakers found. Open Windows Sound settings.");
                 juce::Thread::sleep(1000);
                 continue;
             }
+            if (options_.feedMicrophone && cableActive_.load() &&
+                name(device.Get()).find("CABLE Input") != std::string::npos) {
+                captureReport("Windows playback is set to CABLE Input (used for your iPhone mic). Select "
+                              "your speakers or Virtual Speakers in Windows Sound settings.");
+                juce::Thread::sleep(1000);
+                continue;
+            }
+            const std::wstring activeCaptureId = identity(device.Get());
             if (FAILED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
                                         reinterpret_cast<void**>(client.GetAddressOf())))) {
                 juce::Thread::sleep(500);
@@ -235,7 +258,22 @@ class WinAudioBridge final : public AudioPlatform {
             std::array<float, 16384> raw[2];
             std::array<float, 16384> converted[2];
             bool healthy = true;
+            int defaultCheckTicks = 0;
             while (running_ && healthy) {
+                if (followingDefault && ++defaultCheckTicks >= 500) {
+                    defaultCheckTicks = 0;
+                    ComPtr<IMMDevice> currentDefault;
+                    if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &currentDefault)) &&
+                        currentDefault && identity(currentDefault.Get()) != activeCaptureId) {
+                        healthy = false;
+                        break;
+                    }
+                }
+                if (options_.feedMicrophone && cableActive_.load() &&
+                    name(device.Get()).find("CABLE Input") != std::string::npos) {
+                    healthy = false;
+                    break;
+                }
                 UINT frames = 0;
                 hr = reader->GetNextPacketSize(&frames);
                 if (FAILED(hr)) {
@@ -339,6 +377,7 @@ class WinAudioBridge final : public AudioPlatform {
             }
             if (options_.feedMicrophone && cable)
                 openOutput(cable.Get(), cableClient, cableWriter);
+            cableActive_.store(cableWriter != nullptr);
             enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &realSpeaker);
             if (options_.mirror && realSpeaker &&
                 name(realSpeaker.Get()).find("AudioWire") == std::string::npos)
@@ -353,7 +392,13 @@ class WinAudioBridge final : public AudioPlatform {
             if (options_.feedMicrophone && driver == INVALID_HANDLE_VALUE && retry++ % 100 == 0) {
                 driver = CreateFileW(AW_DEVICE_PATH, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
                                      0, nullptr);
-                hasMic_ = driver != INVALID_HANDLE_VALUE || cableWriter;
+                if (driver == INVALID_HANDLE_VALUE && !cableWriter && enumerator) {
+                    cable = find(enumerator.Get(), eRender, "CABLE Input");
+                    if (cable)
+                        openOutput(cable.Get(), cableClient, cableWriter);
+                }
+                cableActive_.store(driver == INVALID_HANDLE_VALUE && cableWriter != nullptr);
+                hasMic_ = driver != INVALID_HANDLE_VALUE || cableWriter != nullptr;
                 report(driver != INVALID_HANDLE_VALUE ? "AudioWire audio devices ready"
                        : cableWriter ? "Using your existing microphone audio connection"
                                      : "Speaker mode works. Install the AudioWire audio driver to use your "
@@ -404,6 +449,7 @@ class WinAudioBridge final : public AudioPlatform {
             CloseHandle(driver);
         if (cableClient)
             cableClient->Stop();
+        cableActive_.store(false);
         if (mirrorClient)
             mirrorClient->Stop();
         if (SUCCEEDED(initialized))
@@ -411,7 +457,7 @@ class WinAudioBridge final : public AudioPlatform {
     }
     AudioOptions options_;
     AudioCallback callback_;
-    std::atomic<bool> running_{false}, hasMic_{false}, captureReady_{false};
+    std::atomic<bool> running_{false}, hasMic_{false}, captureReady_{false}, cableActive_{false};
     std::thread captureThread_, clockThread_;
     AudioRing<48000> speaker_[2];
     mutable std::mutex mutex_;

@@ -8,13 +8,14 @@
 #include <stdexcept>
 namespace aw {
 Transport::Transport(Role r, Quality q, double rate, int frames, std::function<void(const char*, int)> send)
-    : role_(r), channels_(r == Role::pc ? 2 : 1), rate_(static_cast<int>(rate)), send_(std::move(send)) {
+    : role_(r), channels_(r == Role::pc ? 2 : 1), rate_(static_cast<int>(rate)),
+      maxFrames_(std::clamp(frames, 1, 4096)), send_(std::move(send)) {
     static std::once_flag init;
     std::call_once(init, [] { aoo_initialize(); });
     source_.reset(aoo::isource::create(1));
     sink_.reset(aoo::isink::create(1));
-    if (!source_ || !sink_ || !source_->setup(rate_, frames, channels_) ||
-        !sink_->setup(rate_, frames, r == Role::pc ? 1 : 2))
+    if (!source_ || !sink_ || !source_->setup(rate_, maxFrames_, channels_) ||
+        !sink_->setup(rate_, maxFrames_, r == Role::pc ? 1 : 2))
         throw std::runtime_error("Audio engine could not start");
     source_->set_dynamic_resampling(1);
     sink_->set_dynamic_resampling(1);
@@ -66,12 +67,21 @@ void Transport::setBufferMs(int ms) {
     sink_->set_buffersize(buffer_);
 }
 void Transport::process(const float* const* in, float* const* out, int n) noexcept {
-    const auto t = aoo_osctime_get();
-    source_->process(const_cast<const float**>(in), n, t);
-    const int channels = role_ == Role::pc ? 1 : 2;
-    for (int ch = 0; ch < channels; ++ch)
+    if (n <= 0)
+        return;
+    const int outChannels = role_ == Role::pc ? 1 : 2;
+    for (int ch = 0; ch < outChannels; ++ch)
         std::fill_n(out[ch], n, 0.0f);
-    sink_->process(const_cast<float**>(out), n, t);
+    int offset = 0;
+    while (offset < n) {
+        const int chunk = std::min(n - offset, maxFrames_);
+        const float* inPtr[2] = {in[0] + offset, channels_ > 1 ? in[1] + offset : in[0] + offset};
+        float* outPtr[2] = {out[0] + offset, outChannels > 1 ? out[1] + offset : nullptr};
+        const auto t = aoo_osctime_get();
+        source_->process(inPtr, chunk, t);
+        sink_->process(outPtr, chunk, t);
+        offset += chunk;
+    }
 }
 int32_t Transport::reply(void* user, const char* data, int32_t n) {
     auto* self = static_cast<Transport*>(user);

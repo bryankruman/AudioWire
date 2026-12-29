@@ -148,6 +148,12 @@ void ringTests() {
     check(ring.read(out, 5) == 5 && out[4] == 4, "ring read ordered");
     check(ring.write(in + 5, 5) == 5, "ring wrap write");
     check(ring.read(out, 10) == 8 && out[0] == 5 && out[7] == 9 && out[8] == 0, "ring wrap and silence");
+    check(ring.available() == 0, "ring empty available");
+    check(ring.write(in, 6) == 6 && ring.available() == 6, "ring available after write");
+    ring.discard(4);
+    check(ring.available() == 2 && ring.read(out, 2) == 2 && out[0] == 4 && out[1] == 5, "ring discard");
+    ring.discard(99);
+    check(ring.available() == 0, "ring discard clamp");
     AudioRing<1024> concurrent;
     std::atomic<bool> good{true};
     std::thread producer([&] {
@@ -227,6 +233,14 @@ void audioTests(int phoneRate = 48000) {
     check(microphone, "real encrypted Opus microphone direction");
     p.setQuality(Quality::high);
     f.setQuality(Quality::maximum);
+    // Oversized callbacks (e.g. iOS lock-screen 1024-frame slices) must chunk safely without overflowing AOO.
+    std::array<float, 1024> bigMic{}, bigL{}, bigR{};
+    const float* bigIn[] = {bigMic.data()};
+    float* bigOut[] = {bigL.data(), bigR.data()};
+    for (int i = 0; i < 1024; ++i)
+        bigMic[i] = 0.05f * std::sin(i * 0.03f);
+    f.process(bigIn, bigOut, 1024);
+    f.sendPending();
     p.stop();
     f.stop();
 }

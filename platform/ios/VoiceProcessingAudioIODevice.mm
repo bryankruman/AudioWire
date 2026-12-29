@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "platform/AudioPlatform.h"
+#include "core/AudioRing.h"
 #import <AVFoundation/AVFoundation.h>
 #import <AudioToolbox/AudioToolbox.h>
 #import <UIKit/UIKit.h>
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstring>
 #include <juce_core/juce_core.h>
+#include <juce_events/juce_events.h>
 #include <mutex>
 #include <stdexcept>
 namespace aw {
@@ -18,11 +21,14 @@ class VoiceProcessingAudioIODevice final : public AudioPlatform {
     }
     void start(const AudioOptions& options, AudioCallback callback) override {
         stop();
+        needsRestart_ = false;
+        inputErrors_ = 0;
+        micRing_.discard(micRing_.available());
         options_ = options;
         callback_ = std::move(callback);
         AVAudioSession* session = [AVAudioSession sharedInstance];
         NSError* error = nil;
-        hasMic_ = records(options.mode) && session.recordPermission == AVAudioSessionRecordPermissionGranted;
+        hasMic_ = records(options.mode) && microphonePermissionStatus() == MicPermission::granted;
         const bool voice = options.mode == Mode::speakerphone && options.aec && hasMic_;
         AVAudioSessionCategoryOptions category =
             AVAudioSessionCategoryOptionDefaultToSpeaker | AVAudioSessionCategoryOptionAllowBluetooth;
@@ -42,7 +48,9 @@ class VoiceProcessingAudioIODevice final : public AudioPlatform {
         [session setPreferredIOBufferDuration:0.01 error:nil];
         if (![session setActive:YES error:&error])
             throw std::runtime_error("iPhone audio is busy. Finish the current call and reconnect.");
-        rate_ = session.sampleRate;
+        rate_ = session.sampleRate > 0 ? session.sampleRate : 48000.0;
+        const double duration = session.IOBufferDuration > 0 ? session.IOBufferDuration : 0.01;
+        maxFrames_ = std::clamp(static_cast<int>(std::lround(rate_ * duration)), 128, 4096);
         AudioComponentDescription description{};
         description.componentType = kAudioUnitType_Output;
         description.componentSubType =
@@ -82,6 +90,11 @@ class VoiceProcessingAudioIODevice final : public AudioPlatform {
         }
         require(AudioUnitSetProperty(unit_, kAudioUnitProperty_MaximumFramesPerSlice, kAudioUnitScope_Global,
                                      0, &maximum, sizeof(maximum)));
+        if (hasMic_) {
+            AURenderCallbackStruct inputCb{inputCallback, this};
+            require(AudioUnitSetProperty(unit_, kAudioOutputUnitProperty_SetInputCallback,
+                                         kAudioUnitScope_Global, 0, &inputCb, sizeof(inputCb)));
+        }
         AURenderCallbackStruct render{renderCallback, this};
         require(AudioUnitSetProperty(unit_, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0,
                                      &render, sizeof(render)));
@@ -124,7 +137,19 @@ class VoiceProcessingAudioIODevice final : public AudioPlatform {
                                                                queue:[NSOperationQueue mainQueue]
                                                           usingBlock:^(NSNotification*) {
                                                             self->updateRoute();
+                                                            const double liveRate =
+                                                                [AVAudioSession sharedInstance].sampleRate;
+                                                            if (liveRate > 0 &&
+                                                                std::abs(liveRate - self->rate_) > 1.0)
+                                                                self->needsRestart_ = true;
                                                           }];
+        mediaReset_ = [[NSNotificationCenter defaultCenter]
+            addObserverForName:AVAudioSessionMediaServicesWereResetNotification
+                        object:session
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification*) {
+                      self->needsRestart_ = true;
+                    }];
         lifecycle_ = [[NSNotificationCenter defaultCenter]
             addObserverForName:UIApplicationDidEnterBackgroundNotification
                         object:nil
@@ -152,12 +177,12 @@ class VoiceProcessingAudioIODevice final : public AudioPlatform {
     void stop() override {
         running_ = false;
         for (id observer in @[
-                 interruption_ ?: [NSNull null], routeObserver_ ?: [NSNull null], lifecycle_ ?: [NSNull null],
-                 foreground_ ?: [NSNull null]
+                 interruption_ ?: [NSNull null], routeObserver_ ?: [NSNull null],
+                 mediaReset_ ?: [NSNull null], lifecycle_ ?: [NSNull null], foreground_ ?: [NSNull null]
              ])
             if (observer != [NSNull null])
                 [[NSNotificationCenter defaultCenter] removeObserver:observer];
-        interruption_ = routeObserver_ = lifecycle_ = foreground_ = nil;
+        interruption_ = routeObserver_ = mediaReset_ = lifecycle_ = foreground_ = nil;
         if (unit_) {
             AudioOutputUnitStop(unit_);
             AudioUnitUninitialize(unit_);
@@ -171,11 +196,17 @@ class VoiceProcessingAudioIODevice final : public AudioPlatform {
     double sampleRate() const override {
         return rate_;
     }
+    int maxFrames() const override {
+        return maxFrames_.load();
+    }
     bool microphoneAvailable() const override {
         return hasMic_;
     }
     bool interrupted() const override {
         return interrupted_;
+    }
+    bool needsRestart() const override {
+        return needsRestart_.load();
     }
     bool lowPower() const override {
         return [NSProcessInfo processInfo].lowPowerModeEnabled ||
@@ -203,21 +234,35 @@ class VoiceProcessingAudioIODevice final : public AudioPlatform {
         std::lock_guard<std::mutex> l(mutex_);
         route_ = port.portName ? port.portName.UTF8String : "iPhone Speaker";
     }
-    static OSStatus renderCallback(void* context, AudioUnitRenderActionFlags* flags,
-                                   const AudioTimeStamp* time, UInt32, UInt32 frames, AudioBufferList* data) {
+    static OSStatus inputCallback(void* context, AudioUnitRenderActionFlags* flags,
+                                  const AudioTimeStamp* time, UInt32, UInt32 frames, AudioBufferList*) {
+        auto* self = static_cast<VoiceProcessingAudioIODevice*>(context);
+        if (!self->running_ || self->interrupted_ || !self->hasMic_ || frames == 0 || frames > 4096)
+            return noErr;
+        AudioBufferList mic{};
+        mic.mNumberBuffers = 1;
+        mic.mBuffers[0] = {1, frames * static_cast<UInt32>(sizeof(float)), self->inputScratch_.data()};
+        if (AudioUnitRender(self->unit_, flags, time, 1, frames, &mic) == noErr)
+            self->micRing_.write(self->inputScratch_.data(), frames);
+        else
+            self->inputErrors_.fetch_add(1, std::memory_order_relaxed);
+        return noErr;
+    }
+    static OSStatus renderCallback(void* context, AudioUnitRenderActionFlags*, const AudioTimeStamp*, UInt32,
+                                   UInt32 frames, AudioBufferList* data) {
         auto* self = static_cast<VoiceProcessingAudioIODevice*>(context);
         for (UInt32 i = 0; i < data->mNumberBuffers; ++i)
             if (data->mBuffers[i].mData)
                 std::memset(data->mBuffers[i].mData, 0, data->mBuffers[i].mDataByteSize);
-        if (!self->running_ || self->interrupted_ || frames > 4096)
+        if (!self->running_ || self->interrupted_ || frames == 0 || frames > 4096)
             return noErr;
-        std::fill_n(self->mic_.data(), frames, 0);
+        std::fill_n(self->mic_.data(), frames, 0.0f);
         if (self->hasMic_) {
-            AudioBufferList mic{};
-            mic.mNumberBuffers = 1;
-            mic.mBuffers[0] = {1, frames * 4, self->mic_.data()};
-            if (AudioUnitRender(self->unit_, flags, time, 1, frames, &mic) != noErr)
-                std::fill_n(self->mic_.data(), frames, 0);
+            const auto avail = self->micRing_.available();
+            const auto limit = static_cast<std::size_t>(frames) * 3;
+            if (avail > limit)
+                self->micRing_.discard(avail - frames);
+            self->micRing_.read(self->mic_.data(), frames);
         }
         const float* input[] = {self->mic_.data()};
         float* output[] = {self->left_.data(), self->right_.data()};
@@ -238,13 +283,16 @@ class VoiceProcessingAudioIODevice final : public AudioPlatform {
     AudioOptions options_;
     AudioCallback callback_;
     AudioUnit unit_ = nullptr;
-    std::array<float, 4096> mic_{}, left_{}, right_{};
-    std::atomic<bool> running_{false}, interrupted_{false};
+    AudioRing<16384> micRing_;
+    std::array<float, 4096> inputScratch_{}, mic_{}, left_{}, right_{};
+    std::atomic<bool> running_{false}, interrupted_{false}, needsRestart_{false};
+    std::atomic<int> maxFrames_{480};
+    std::atomic<std::uint64_t> inputErrors_{0};
     bool hasMic_ = false;
     double rate_ = 48000;
     mutable std::mutex mutex_;
     std::string route_ = "iPhone Speaker";
-    id interruption_ = nil, routeObserver_ = nil, lifecycle_ = nil, foreground_ = nil;
+    id interruption_ = nil, routeObserver_ = nil, mediaReset_ = nil, lifecycle_ = nil, foreground_ = nil;
 };
 std::unique_ptr<AudioPlatform> makeAudioPlatform() {
     return std::make_unique<VoiceProcessingAudioIODevice>();
@@ -257,5 +305,50 @@ void openPermissionSettings() {
     [[UIApplication sharedApplication] openURL:[NSURL URLWithString:UIApplicationOpenSettingsURLString]
                                        options:@{}
                              completionHandler:nil];
+}
+MicPermission microphonePermissionStatus() {
+    if (@available(iOS 17.0, *)) {
+        switch ([AVAudioApplication sharedApplication].recordPermission) {
+        case AVAudioApplicationRecordPermissionGranted:
+            return MicPermission::granted;
+        case AVAudioApplicationRecordPermissionDenied:
+            return MicPermission::denied;
+        default:
+            return MicPermission::undetermined;
+        }
+    }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    switch ([AVAudioSession sharedInstance].recordPermission) {
+    case AVAudioSessionRecordPermissionGranted:
+        return MicPermission::granted;
+    case AVAudioSessionRecordPermissionDenied:
+        return MicPermission::denied;
+    default:
+        return MicPermission::undetermined;
+    }
+#pragma clang diagnostic pop
+}
+void requestMicrophonePermission(std::function<void(bool)> completion) {
+    auto shared = std::make_shared<std::function<void(bool)>>(std::move(completion));
+    auto dispatch = [shared](BOOL granted) {
+        const bool ok = granted != NO;
+        juce::MessageManager::callAsync([shared, ok] {
+            if (*shared)
+                (*shared)(ok);
+        });
+    };
+    if (@available(iOS 17.0, *)) {
+        [AVAudioApplication requestRecordPermissionWithCompletionHandler:^(BOOL granted) {
+          dispatch(granted);
+        }];
+        return;
+    }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    [[AVAudioSession sharedInstance] requestRecordPermission:^(BOOL granted) {
+      dispatch(granted);
+    }];
+#pragma clang diagnostic pop
 }
 } // namespace aw

@@ -187,4 +187,11 @@ void openSoundSettings() {
 void openPermissionSettings() {
     openSoundSettings();
 }
+MicPermission microphonePermissionStatus() {
+    return MicPermission::granted;
+}
+void requestMicrophonePermission(std::function<void(bool)> completion) {
+    if (completion)
+        completion(true);
+}
 } // namespace aw

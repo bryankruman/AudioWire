@@ -21,10 +21,19 @@ endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
     set(aw_ios_window "${JUCE_SOURCE_DIR}/modules/juce_gui_basics/native/juce_ios_Windowing.mm")
     file(READ "${aw_ios_window}" aw_ios_source)
+    string(REPLACE "\r\n" "\n" aw_ios_source "${aw_ios_source}")
+    set(aw_ios_before "${aw_ios_source}")
     if(NOT aw_ios_source MATCHES "AudioWire pairing URL")
         string(REPLACE "    // mostly stolen from didPickDocumentAtURL"
             "    // AudioWire pairing URL is a command, not a security-scoped file.\n    if ([[url absoluteString] hasPrefix:@\"audiowire://\"])\n    {\n        if (auto* app = JUCEApplicationBase::getInstance())\n            app->anotherInstanceStarted (nsStringToJuce ([url absoluteString]));\n        return YES;\n    }\n    // mostly stolen from didPickDocumentAtURL"
             aw_ios_source "${aw_ios_source}")
+    endif()
+    if(NOT aw_ios_source MATCHES "openURL:\\(NSURL \\*\\)url options:")
+        string(REPLACE "- (BOOL) application:(UIApplication *)application openURL:(NSURL *)\n        url sourceApplication:(NSString *)sourceApplication annotation:(id)\n        annotation"
+            "- (BOOL) application:(UIApplication *)application openURL:(NSURL *)url options:(NSDictionary<UIApplicationOpenURLOptionsKey, id> *)options\n{\n    ignoreUnused (options);\n    if (! JUCEApplicationBase::getInstance())\n        [self applicationDidFinishLaunching: application];\n    if ([[url absoluteString] hasPrefix:@\"audiowire://\"])\n    {\n        if (auto* app = JUCEApplicationBase::getInstance())\n            app->anotherInstanceStarted (nsStringToJuce ([url absoluteString]));\n        return YES;\n    }\n    return [self application: application openURL: url sourceApplication: nil annotation: @{}];\n}\n\n- (BOOL) application:(UIApplication *)application openURL:(NSURL *)\n        url sourceApplication:(NSString *)sourceApplication annotation:(id)\n        annotation"
+            aw_ios_source "${aw_ios_source}")
+    endif()
+    if(NOT aw_ios_source STREQUAL aw_ios_before)
         file(WRITE "${aw_ios_window}" "${aw_ios_source}")
     endif()
 endif()
@@ -32,9 +41,10 @@ add_subdirectory(${JUCE_SOURCE_DIR} ${CMAKE_BINARY_DIR}/deps/JUCE EXCLUDE_FROM_A
 if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
     set(aw_plist "<plist version=\"1.0\"><dict><key>NSLocalNetworkUsageDescription</key><string>AudioWire finds your PC on this Wi-Fi.</string><key>NSBonjourServices</key><array><string>_audiowire._udp</string></array><key>UIBackgroundModes</key><array><string>audio</string></array><key>CFBundleURLTypes</key><array><dict><key>CFBundleURLSchemes</key><array><string>audiowire</string></array></dict></array></dict></plist>")
 endif()
+set(AUDIOWIRE_BUNDLE_ID "ai.rlab.audiowire" CACHE STRING "iOS bundle identifier")
 juce_add_gui_app(AudioWire COMPANY_NAME "AudioWire contributors"
     ICON_BIG ../app/assets/AudioWire.svg
-    BUNDLE_ID ai.rlab.audiowire PRODUCT_NAME AudioWire VERSION ${PROJECT_VERSION}
+    BUNDLE_ID "${AUDIOWIRE_BUNDLE_ID}" PRODUCT_NAME AudioWire VERSION ${PROJECT_VERSION}
     MICROPHONE_PERMISSION_ENABLED TRUE
     MICROPHONE_PERMISSION_TEXT "AudioWire sends your microphone to your paired PC."
     PLIST_TO_MERGE "${aw_plist}")

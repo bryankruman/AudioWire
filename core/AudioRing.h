@@ -29,6 +29,17 @@ template <std::size_t Capacity> class AudioRing {
         read_.store(r + count, std::memory_order_release);
         return count;
     }
+    std::size_t available() const noexcept {
+        auto r = read_.load(std::memory_order_acquire), w = write_.load(std::memory_order_acquire);
+        return w - r;
+    }
+    void discard(std::size_t n) noexcept {
+        auto r = read_.load(std::memory_order_relaxed), w = write_.load(std::memory_order_acquire);
+        const auto avail = w - r;
+        if (n > avail)
+            n = avail;
+        read_.store(r + n, std::memory_order_release);
+    }
 
   private:
     std::array<float, Capacity> buffer_{};

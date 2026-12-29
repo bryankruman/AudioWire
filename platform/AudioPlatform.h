@@ -31,6 +31,9 @@ class AudioPlatform {
     virtual bool interrupted() const {
         return false;
     }
+    virtual bool needsRestart() const {
+        return false;
+    }
     virtual bool lowPower() const {
         return false;
     }
@@ -42,9 +45,12 @@ class AudioPlatform {
     }
     virtual bool useAsDefault(bool) = 0;
 };
+enum class MicPermission { undetermined, granted, denied };
 std::unique_ptr<AudioPlatform> makeAudioPlatform();
 int runAudioTest();
 void setAutostart(bool);
 void openSoundSettings();
 void openPermissionSettings();
+MicPermission microphonePermissionStatus();
+void requestMicrophonePermission(std::function<void(bool)> completion);
 } // namespace aw

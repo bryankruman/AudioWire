@@ -453,16 +453,30 @@ void MainView::timerCallback() {
     action_.setColour(juce::TextButton::buttonColourId,
                       s.state == State::connected ? juce::Colour(0xff235a4a) : panel);
     if (phone_) {
-        int selected = devices_.getSelectedId();
-        devicesCache_ = s.devices;
-        devices_.clear();
-        int i = 1;
-        for (auto& d : s.devices)
-            devices_.addItem(d.name, i++);
-        if (selected > 0 && selected < i)
-            devices_.setSelectedId(selected, juce::dontSendNotification);
-        else if (i == 2)
-            devices_.setSelectedId(1);
+        const bool changed =
+            devicesCache_.size() != s.devices.size() ||
+            !std::equal(devicesCache_.begin(), devicesCache_.end(), s.devices.begin(),
+                        [](const Device& a, const Device& b) {
+                            return a.id == b.id && a.name == b.name && a.host == b.host && a.port == b.port;
+                        });
+        if (changed) {
+            std::string selectedId;
+            const int oldIdx = devices_.getSelectedId() - 1;
+            if (oldIdx >= 0 && oldIdx < static_cast<int>(devicesCache_.size()))
+                selectedId = devicesCache_[static_cast<size_t>(oldIdx)].id;
+            devicesCache_ = s.devices;
+            devices_.clear(juce::dontSendNotification);
+            int i = 1, restoreId = 0;
+            for (const auto& d : s.devices) {
+                if (!selectedId.empty() && d.id == selectedId)
+                    restoreId = i;
+                devices_.addItem(d.name, i++);
+            }
+            if (restoreId > 0)
+                devices_.setSelectedId(restoreId, juce::dontSendNotification);
+            else if (i == 2)
+                devices_.setSelectedId(1, juce::dontSendNotification);
+        }
     }
     if (phone_) {
         pairHint_.setText(s.devices.empty()
@@ -554,10 +568,15 @@ void MainView::paint(juce::Graphics& g) {
             }
         }
         if (!phone_ && s.state == State::connected) {
+            const auto ownMode = runtime_.settings().mode;
+            const char* modeLabel = ownMode == Mode::speakerphone ? "Speakerphone"
+                                    : ownMode == Mode::speaker    ? "Speaker only"
+                                                                  : "Mic only";
             label(g, juce::String(s.peer), {24, 354, w, 42}, 26, text, true);
             label(g,
-                  s.battery >= 0 ? juce::String(static_cast<int>(s.battery)) + "% battery | Speakerphone"
-                                 : "Your iPhone is connected",
+                  s.battery >= 0
+                      ? juce::String(static_cast<int>(s.battery)) + "% battery | " + juce::String(modeLabel)
+                      : juce::String("Your iPhone is connected | ") + juce::String(modeLabel),
                   {24, 402, w, 30}, 16, muted);
         }
         if (phone_)

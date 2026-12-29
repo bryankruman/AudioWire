@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <winsock2.h>
+#include <ws2tcpip.h>
+#include <iphlpapi.h>
 #include "core/Discovery.h"
+#include <algorithm>
 #include <atomic>
 #include <juce_core/juce_core.h>
 #include <mdns.h>
 #include <thread>
-#include <ws2tcpip.h>
+#include <vector>
 namespace aw {
 class MdnsWindows final : public Discovery {
     struct Service {
@@ -52,12 +55,10 @@ class MdnsWindows final : public Discovery {
             return 0;
         alignas(4) char out[4096]{};
         mdns_record_t answer = s.answer;
-        if (queryName == s.instance && type == MDNS_RECORDTYPE_SRV)
+        if (queryName == s.instance && (type == MDNS_RECORDTYPE_SRV || type == MDNS_RECORDTYPE_TXT))
             answer = s.extra[0];
         else if (queryName == s.hostname && type == MDNS_RECORDTYPE_A)
             answer = s.extra[1];
-        else if (queryName == s.instance && type == MDNS_RECORDTYPE_TXT)
-            answer = s.extra[2];
         if (klass & MDNS_UNICAST_RESPONSE)
             mdns_query_answer_unicast(sock, from, addrlen, out, sizeof(out), queryId,
                                       static_cast<mdns_record_type_t>(type), queryName.data(),
@@ -66,18 +67,73 @@ class MdnsWindows final : public Discovery {
             mdns_query_answer_multicast(sock, out, sizeof(out), answer, nullptr, 0, s.extra, 7);
         return 0;
     }
-    void run() {
-        WSADATA winsock{};
-        WSAStartup(MAKEWORD(2, 2), &winsock);
-        while (running_) {
-            std::vector<std::unique_ptr<Service>> services;
+    static std::vector<std::string> lanIpv4Addresses() {
+        std::vector<std::string> gatewayIps, fallbackIps;
+        ULONG size = 16384;
+        std::vector<BYTE> buffer(size);
+        auto* adapters = reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buffer.data());
+        ULONG rc = GetAdaptersAddresses(AF_INET, GAA_FLAG_INCLUDE_GATEWAYS, nullptr, adapters, &size);
+        if (rc == ERROR_BUFFER_OVERFLOW) {
+            buffer.resize(size);
+            adapters = reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buffer.data());
+            rc = GetAdaptersAddresses(AF_INET, GAA_FLAG_INCLUDE_GATEWAYS, nullptr, adapters, &size);
+        }
+        if (rc == NO_ERROR) {
+            for (auto* a = adapters; a; a = a->Next) {
+                if (a->OperStatus != IfOperStatusUp || a->IfType == IF_TYPE_SOFTWARE_LOOPBACK ||
+                    a->IfType == IF_TYPE_TUNNEL)
+                    continue;
+                for (auto* u = a->FirstUnicastAddress; u; u = u->Next) {
+                    if (!u->Address.lpSockaddr || u->Address.lpSockaddr->sa_family != AF_INET)
+                        continue;
+                    const auto* sin = reinterpret_cast<const sockaddr_in*>(u->Address.lpSockaddr);
+                    char text[INET_ADDRSTRLEN]{};
+                    if (!inet_ntop(AF_INET, &sin->sin_addr, text, sizeof(text)))
+                        continue;
+                    std::string ip(text);
+                    if (ip.rfind("127.", 0) == 0 || ip.rfind("169.254.", 0) == 0 || ip == "0.0.0.0")
+                        continue;
+                    auto& dst = a->FirstGatewayAddress ? gatewayIps : fallbackIps;
+                    if (std::find(dst.begin(), dst.end(), ip) == dst.end())
+                        dst.push_back(std::move(ip));
+                }
+            }
+        }
+        auto& result = !gatewayIps.empty() ? gatewayIps : fallbackIps;
+        if (result.empty()) {
             for (auto ip : juce::IPAddress::getAllAddresses()) {
                 if (ip.isIPv6 || ip.toString().startsWith("127.") || ip.toString().startsWith("169.254."))
                     continue;
+                result.push_back(ip.toString().toStdString());
+            }
+        }
+        std::sort(result.begin(), result.end());
+        return result;
+    }
+    void run() {
+        WSADATA winsock{};
+        WSAStartup(MAKEWORD(2, 2), &winsock);
+        std::vector<std::unique_ptr<Service>> services;
+        std::vector<std::string> activeIps;
+        auto closeAll = [&](bool goodbye) {
+            for (auto& s : services) {
+                if (goodbye) {
+                    alignas(4) char out[4096]{};
+                    mdns_goodbye_multicast(s->socket, out, sizeof(out), s->answer, nullptr, 0, s->extra, 7);
+                }
+                mdns_socket_close(s->socket);
+            }
+            services.clear();
+        };
+        auto openFor = [&](const std::vector<std::string>& ips) {
+            closeAll(false);
+            activeIps = ips;
+            for (const auto& ip : ips) {
                 sockaddr_in address{};
                 address.sin_family = AF_INET;
                 address.sin_port = htons(MDNS_PORT);
-                inet_pton(AF_INET, ip.toString().toRawUTF8(), &address.sin_addr);
+                if (inet_pton(AF_INET, ip.c_str(), &address.sin_addr) != 1)
+                    continue;
                 int sock = mdns_socket_open_ipv4(&address);
                 if (sock < 0)
                     continue;
@@ -114,7 +170,9 @@ class MdnsWindows final : public Discovery {
                 mdns_announce_multicast(sock, out, sizeof(out), s.answer, nullptr, 0, s.extra, 7);
                 services.push_back(std::move(service));
             }
-            // Reopen periodically to follow Wi-Fi/interface changes and PC resume.
+        };
+        openFor(lanIpv4Addresses());
+        while (running_) {
             for (int tick = 0; running_ && tick < 300; ++tick) {
                 for (auto& s : services) {
                     alignas(4) char data[4096]{};
@@ -122,12 +180,20 @@ class MdnsWindows final : public Discovery {
                 }
                 juce::Thread::sleep(100);
             }
-            for (auto& s : services) {
-                alignas(4) char out[4096]{};
-                mdns_goodbye_multicast(s->socket, out, sizeof(out), s->answer, nullptr, 0, s->extra, 7);
-                mdns_socket_close(s->socket);
+            if (!running_)
+                break;
+            // Re-announce without sending goodbye, and reopen sockets only if LAN interfaces changed.
+            auto latestIps = lanIpv4Addresses();
+            if (latestIps != activeIps || services.empty()) {
+                openFor(latestIps);
+            } else {
+                for (auto& s : services) {
+                    alignas(4) char out[4096]{};
+                    mdns_announce_multicast(s->socket, out, sizeof(out), s->answer, nullptr, 0, s->extra, 7);
+                }
             }
         }
+        closeAll(true);
         WSACleanup();
     }
     Device device_;

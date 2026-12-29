@@ -1,4 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <iphlpapi.h>
+#endif
 #include "Runtime.h"
 #include <algorithm>
 #include <cmath>
@@ -70,6 +75,46 @@ uint16_t port(const juce::var& v, const char* f) {
 }
 } // namespace
 std::string lanAddress() {
+#ifdef _WIN32
+    ULONG size = 16384;
+    std::vector<BYTE> buffer(size);
+    auto* adapters = reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buffer.data());
+    ULONG rc = GetAdaptersAddresses(AF_INET, GAA_FLAG_INCLUDE_GATEWAYS, nullptr, adapters, &size);
+    if (rc == ERROR_BUFFER_OVERFLOW) {
+        buffer.resize(size);
+        adapters = reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buffer.data());
+        rc = GetAdaptersAddresses(AF_INET, GAA_FLAG_INCLUDE_GATEWAYS, nullptr, adapters, &size);
+    }
+    if (rc == NO_ERROR) {
+        auto isPrivateLan = [](const sockaddr_in* sin) {
+            const auto* b = reinterpret_cast<const unsigned char*>(&sin->sin_addr);
+            return (b[0] == 192 && b[1] == 168) || b[0] == 10 || (b[0] == 172 && b[1] >= 16 && b[1] <= 31);
+        };
+        std::string gatewayFallback;
+        for (auto* a = adapters; a; a = a->Next) {
+            if (a->OperStatus != IfOperStatusUp || a->IfType == IF_TYPE_SOFTWARE_LOOPBACK ||
+                a->IfType == IF_TYPE_TUNNEL || !a->FirstGatewayAddress)
+                continue;
+            for (auto* u = a->FirstUnicastAddress; u; u = u->Next) {
+                if (!u->Address.lpSockaddr || u->Address.lpSockaddr->sa_family != AF_INET)
+                    continue;
+                const auto* sin = reinterpret_cast<const sockaddr_in*>(u->Address.lpSockaddr);
+                char text[INET_ADDRSTRLEN]{};
+                if (!inet_ntop(AF_INET, &sin->sin_addr, text, sizeof(text)))
+                    continue;
+                std::string ip(text);
+                if (ip.rfind("127.", 0) == 0 || ip.rfind("169.254.", 0) == 0 || ip == "0.0.0.0")
+                    continue;
+                if (isPrivateLan(sin))
+                    return ip;
+                if (gatewayFallback.empty())
+                    gatewayFallback = ip;
+            }
+        }
+        if (!gatewayFallback.empty())
+            return gatewayFallback;
+    }
+#endif
     std::string fallback;
     for (auto a : juce::IPAddress::getAllAddresses()) {
         const auto ip = a.toString();
@@ -104,8 +149,9 @@ void Runtime::start() {
         throw std::runtime_error("AudioWire could not open the Wi-Fi connection");
     udpPort_ = static_cast<uint16_t>(udp_->getBoundPort());
     if (role_ == Role::pc) {
+        constexpr int defaultTcpPort = 47821;
         listener_ = std::make_unique<juce::StreamingSocket>();
-        if (!listener_->createListener(0))
+        if (!((persist_ && listener_->createListener(defaultTcpPort)) || listener_->createListener(0)))
             throw std::runtime_error("AudioWire could not listen for your iPhone");
         tcpPort_ = static_cast<uint16_t>(listener_->getBoundPort());
         pairNew();
