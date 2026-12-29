@@ -55,6 +55,18 @@ ComPtr<IMMDevice> find(IMMDeviceEnumerator* enumerator, EDataFlow flow, const st
     }
     return result;
 }
+bool isVbCableEndpoint(const std::string& deviceName) {
+    return deviceName.find("CABLE Input") != std::string::npos ||
+           deviceName.find("VB-Audio Virtual Cable") != std::string::npos ||
+           deviceName.find("CABLE In ") != std::string::npos;
+}
+ComPtr<IMMDevice> findVbCable(IMMDeviceEnumerator* enumerator) {
+    for (const char* pattern : {"CABLE Input", "Speakers (VB-Audio Virtual Cable)", "VB-Audio Virtual Cable"}) {
+        if (auto d = find(enumerator, eRender, pattern))
+            return d;
+    }
+    return {};
+}
 WAVEFORMATEXTENSIBLE floatFormat(int channels) {
     WAVEFORMATEXTENSIBLE f{};
     f.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
@@ -148,7 +160,7 @@ class WinAudioBridge final : public AudioPlatform {
                     ComPtr<IMMDevice> d;
                     devices->Item(i, &d);
                     auto n = name(d.Get());
-                    if (n.find("CABLE Input") != std::string::npos)
+                    if (isVbCableEndpoint(n))
                         continue;
                     result.push_back({n, n, "", 0});
                 }
@@ -220,10 +232,9 @@ class WinAudioBridge final : public AudioPlatform {
                 juce::Thread::sleep(1000);
                 continue;
             }
-            if (options_.feedMicrophone && cableActive_.load() &&
-                name(device.Get()).find("CABLE Input") != std::string::npos) {
-                captureReport("Windows playback is set to CABLE Input (used for your iPhone mic). Select "
-                              "your speakers or Virtual Speakers in Windows Sound settings.");
+            if (options_.feedMicrophone && cableActive_.load() && isVbCableEndpoint(name(device.Get()))) {
+                captureReport("Windows playback is set to VB-Audio Virtual Cable (used for your iPhone mic). "
+                              "Select your speakers or Virtual Speakers in Windows Sound settings.");
                 juce::Thread::sleep(1000);
                 continue;
             }
@@ -270,7 +281,7 @@ class WinAudioBridge final : public AudioPlatform {
                     }
                 }
                 if (options_.feedMicrophone && cableActive_.load() &&
-                    name(device.Get()).find("CABLE Input") != std::string::npos) {
+                    isVbCableEndpoint(name(device.Get()))) {
                     healthy = false;
                     break;
                 }
@@ -369,7 +380,7 @@ class WinAudioBridge final : public AudioPlatform {
         };
         CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator));
         if (enumerator) {
-            cable = find(enumerator.Get(), eRender, "CABLE Input");
+            cable = findVbCable(enumerator.Get());
             auto mic = find(enumerator.Get(), eCapture, "AudioWire Microphone");
             if (mic) {
                 std::lock_guard<std::mutex> l(mutex_);
@@ -393,7 +404,7 @@ class WinAudioBridge final : public AudioPlatform {
                 driver = CreateFileW(AW_DEVICE_PATH, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
                                      0, nullptr);
                 if (driver == INVALID_HANDLE_VALUE && !cableWriter && enumerator) {
-                    cable = find(enumerator.Get(), eRender, "CABLE Input");
+                    cable = findVbCable(enumerator.Get());
                     if (cable)
                         openOutput(cable.Get(), cableClient, cableWriter);
                 }

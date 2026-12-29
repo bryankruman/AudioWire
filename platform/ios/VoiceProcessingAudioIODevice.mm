@@ -308,7 +308,7 @@ void openPermissionSettings() {
 }
 MicPermission microphonePermissionStatus() {
     if (@available(iOS 17.0, *)) {
-        switch ([AVAudioApplication sharedApplication].recordPermission) {
+        switch ([AVAudioApplication sharedInstance].recordPermission) {
         case AVAudioApplicationRecordPermissionGranted:
             return MicPermission::granted;
         case AVAudioApplicationRecordPermissionDenied:
