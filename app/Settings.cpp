@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "Settings.h"
 #include "core/Pairing.h"
+#include "platform/AudioPlatform.h"
 namespace aw {
 juce::File settingsDirectory() {
     return juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory).getChildFile("AudioWire");
@@ -11,11 +12,11 @@ Settings Settings::load() {
     s.id = root.getProperty("id", juce::String(randomId())).toString().toStdString();
     if (s.id.size() != 16 || s.id.find_first_not_of("0123456789abcdef") != std::string::npos)
         s.id = randomId();
-    s.name = root.getProperty("name", juce::SystemStats::getComputerName())
-                 .toString()
-                 .substring(0, 64)
-                 .toStdString();
-    s.name = displayName(s.name);
+    auto rawName = root.getProperty("name", juce::String()).toString().trim();
+    if (rawName.isEmpty() || rawName.equalsIgnoreCase("localhost") ||
+        rawName.equalsIgnoreCase("localhost.localdomain"))
+        rawName = juce::String(defaultDeviceName());
+    s.name = displayName(rawName.substring(0, 64).toStdString());
     s.mode = static_cast<Mode>(juce::jlimit(0, 2, static_cast<int>(root.getProperty("mode", 0))));
     s.quality = static_cast<Quality>(juce::jlimit(0, 3, static_cast<int>(root.getProperty("quality", 0))));
     s.audio.mode = s.mode;

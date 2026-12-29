@@ -48,6 +48,7 @@ class AudioPlatform {
 enum class MicPermission { undetermined, granted, denied };
 std::unique_ptr<AudioPlatform> makeAudioPlatform();
 int runAudioTest();
+std::string defaultDeviceName();
 void setAutostart(bool);
 void openSoundSettings();
 void openPermissionSettings();

@@ -151,6 +151,13 @@ MainView::MainView(Runtime& runtime, AudioPlatform* audio, bool phone)
             return;
         const bool enabled = allSound_.getToggleState(), applied = audio_->useAsDefault(enabled) && enabled;
         allSound_.setToggleState(applied, juce::dontSendNotification);
+        if (enabled && !applied) {
+            localError_ = audio_->status();
+            dirty_ = true;
+        } else if (applied) {
+            localError_.clear();
+            dirty_ = true;
+        }
         auto s = runtime_.settings();
         s.allSound = applied;
         runtime_.updateSettings(s);

@@ -297,6 +297,14 @@ class VoiceProcessingAudioIODevice final : public AudioPlatform {
 std::unique_ptr<AudioPlatform> makeAudioPlatform() {
     return std::make_unique<VoiceProcessingAudioIODevice>();
 }
+std::string defaultDeviceName() {
+    NSString* name = [UIDevice currentDevice].name;
+    const auto trimmed = name ? juce::String::fromUTF8([name UTF8String]).trim() : juce::String();
+    if (trimmed.isEmpty() || trimmed.equalsIgnoreCase("localhost") ||
+        trimmed.equalsIgnoreCase("localhost.localdomain"))
+        return "iPhone";
+    return trimmed.toStdString();
+}
 void setAutostart(bool) {}
 void openSoundSettings() {
     openPermissionSettings();

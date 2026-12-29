@@ -166,6 +166,10 @@ void recoverDefaultAudio() {
         CoUninitialize();
 }
 
+std::string defaultDeviceName() {
+    const auto name = juce::SystemStats::getComputerName().trim().toStdString();
+    return name.empty() ? "Windows PC" : name;
+}
 void setAutostart(bool enabled) {
     HKEY key = nullptr;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0,
