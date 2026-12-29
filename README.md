@@ -6,7 +6,7 @@ AudioWire turns an iPhone into a wireless speaker and microphone for a Windows P
 
 ## Use the Windows development build
 
-Build from source with the instructions below, then open `AudioWire.exe`. Click **Pair a new phone** to display a six-digit code and a locally generated QR code. The code expires after two minutes and permits five attempts. The phone selects the PC on Wi-Fi or enters the displayed address and port.
+Build from source with the instructions below, then open `AudioWire.exe`. Its window shows a locally generated QR code and a six-digit code. On the iPhone, tap **Scan QR code** and point the camera at the PC. Or pick the PC from the list and type the code, or enter the PC's address. A code lasts two minutes and permits five attempts.
 
 A paired phone reconnects with its stored key. Pick **Speakerphone**, **Speaker only**, or **Mic only**. Volume and microphone mute are shared over the encrypted connection. Settings and pairing survive restarting the app.
 
@@ -57,9 +57,9 @@ For a real iPhone, generate with `iphoneos`, set your own Xcode development team
 | Security | Ristretto255 SPAKE2-style pairing, mutual key confirmation, per-direction session keys, ChaCha20-Poly1305 packets, replay window |
 | Windows | Tray application, standard PC sound capture, microphone driver feed, optional PC sound mirroring, DPAPI key protection, autostart |
 | iOS | Native voice-processing audio unit, echo-convergence microphone gate, Network-framework discovery, Keychain storage, interruption/background handling |
-| UI | Connection and pairing, manual address and QR links, modes, mute, volume, saved devices, settings, diagnostics |
+| UI | Connection and pairing, in-app QR scanner, manual address and QR links, modes, mute, volume, saved devices, settings, diagnostics |
 | Driver | SysVAD-derived speaker and microphone, bounded buffered-I/O feed, silence on underrun, statistics, x64/ARM64 WDK project |
-| Packaging | Inno Setup installer, SetupAPI device helper, local-subnet/private-network firewall rules, signature gates for release packaging |
+| Packaging | Inno Setup installer, SetupAPI device helper, private-network firewall rules, signature gates for release packaging |
 | Validation | Core tests, TCP pairing/reconnect test, exhaustive PCM conversion test, app and iOS CI definitions |
 
 The custom pairing protocol needs independent cryptographic review before public release. The diagnostics latency value measures control-channel round-trip time; it is not a mouth-to-ear measurement. Echo quality, Wi-Fi reconnection timing, and the 60 ms acoustic target require a real PC and iPhone.

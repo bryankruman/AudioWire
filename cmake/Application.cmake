@@ -39,7 +39,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
 endif()
 add_subdirectory(${JUCE_SOURCE_DIR} ${CMAKE_BINARY_DIR}/deps/JUCE EXCLUDE_FROM_ALL)
 if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
-    set(aw_plist "<plist version=\"1.0\"><dict><key>NSLocalNetworkUsageDescription</key><string>AudioWire finds your PC on this Wi-Fi.</string><key>NSBonjourServices</key><array><string>_audiowire._udp</string></array><key>UIBackgroundModes</key><array><string>audio</string></array><key>CFBundleURLTypes</key><array><dict><key>CFBundleURLSchemes</key><array><string>audiowire</string></array></dict></array><key>UIApplicationSceneManifest</key><dict><key>UIApplicationSupportsMultipleScenes</key><false/><key>UISceneConfigurations</key><dict><key>UIWindowSceneSessionRoleApplication</key><array><dict><key>UISceneConfigurationName</key><string>Default Configuration</string><key>UISceneDelegateClassName</key><string>JuceSceneDelegate</string></dict></array></dict></dict></dict></plist>")
+    set(aw_plist "<plist version=\"1.0\"><dict><key>NSLocalNetworkUsageDescription</key><string>AudioWire finds and connects to your PC on your home network.</string><key>NSBonjourServices</key><array><string>_audiowire._udp</string></array><key>UIBackgroundModes</key><array><string>audio</string></array><key>CFBundleURLTypes</key><array><dict><key>CFBundleURLSchemes</key><array><string>audiowire</string></array></dict></array><key>UIApplicationSceneManifest</key><dict><key>UIApplicationSupportsMultipleScenes</key><false/><key>UISceneConfigurations</key><dict><key>UIWindowSceneSessionRoleApplication</key><array><dict><key>UISceneConfigurationName</key><string>Default Configuration</string><key>UISceneDelegateClassName</key><string>JuceSceneDelegate</string></dict></array></dict></dict></dict></plist>")
 endif()
 set(AUDIOWIRE_BUNDLE_ID "ai.rlab.audiowire" CACHE STRING "iOS bundle identifier")
 juce_add_gui_app(AudioWire COMPANY_NAME "AudioWire contributors"
@@ -47,11 +47,13 @@ juce_add_gui_app(AudioWire COMPANY_NAME "AudioWire contributors"
     BUNDLE_ID "${AUDIOWIRE_BUNDLE_ID}" PRODUCT_NAME AudioWire VERSION ${PROJECT_VERSION}
     MICROPHONE_PERMISSION_ENABLED TRUE
     MICROPHONE_PERMISSION_TEXT "AudioWire sends your microphone to your paired PC."
+    CAMERA_PERMISSION_ENABLED TRUE
+    CAMERA_PERMISSION_TEXT "AudioWire uses the camera to scan the pairing code shown on your PC."
     PLIST_TO_MERGE "${aw_plist}")
 aw_dependency(qrcodegen nayuki/QR-Code-generator 3c6d0b3cefb4e049dc337e82237c9644399716a8)
 add_library(aw_qr STATIC ${qrcodegen_SOURCE_DIR}/cpp/qrcodegen.cpp)
 target_include_directories(aw_qr PUBLIC ${qrcodegen_SOURCE_DIR}/cpp)
-target_sources(AudioWire PRIVATE app/Main.cpp app/Runtime.cpp app/Settings.cpp app/MainView.cpp)
+target_sources(AudioWire PRIVATE app/Main.cpp app/Runtime.cpp app/Settings.cpp app/MainView.cpp app/Ui.cpp app/Finder.cpp)
 target_link_libraries(AudioWire PRIVATE audiowire_core aw_qr juce::juce_gui_extra juce::juce_audio_devices)
 target_compile_definitions(AudioWire PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_DISPLAY_SPLASH_SCREEN=0
     JUCE_REPORT_APP_USAGE=0 JUCE_MODAL_LOOPS_PERMITTED=1 AUDIOWIRE_VERSION="${PROJECT_VERSION}")
@@ -68,9 +70,9 @@ if(WIN32)
 elseif(CMAKE_SYSTEM_NAME STREQUAL "iOS")
     enable_language(OBJCXX)
     target_sources(AudioWire PRIVATE platform/ios/VoiceProcessingAudioIODevice.mm
-        platform/ios/NwBrowserDiscovery.mm platform/ios/KeychainKeyStore.mm)
+        platform/ios/NwBrowserDiscovery.mm platform/ios/KeychainKeyStore.mm platform/ios/QrScanner.mm)
     set_source_files_properties(platform/ios/VoiceProcessingAudioIODevice.mm
-        platform/ios/NwBrowserDiscovery.mm platform/ios/KeychainKeyStore.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+        platform/ios/NwBrowserDiscovery.mm platform/ios/KeychainKeyStore.mm platform/ios/QrScanner.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
     target_link_libraries(AudioWire PRIVATE "-framework AVFoundation" "-framework AudioToolbox"
         "-framework Network" "-framework Security" "-framework UIKit")
     set_target_properties(AudioWire PROPERTIES XCODE_GENERATE_SCHEME ON

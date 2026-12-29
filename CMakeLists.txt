@@ -12,7 +12,7 @@ set(AUDIOWIRE_VENDOR_DIR "" CACHE PATH "Optional directory of checked-out depend
 include(cmake/Dependencies.cmake)
 add_library(audiowire_core
     core/Pairing.cpp core/SecureTransport.cpp core/Session.cpp core/Control.cpp
-    core/Transport.cpp)
+    core/Transport.cpp core/Probe.cpp)
 target_include_directories(audiowire_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(audiowire_core PUBLIC sodium aw_aoo)
 if(MSVC)

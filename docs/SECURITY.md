@@ -8,9 +8,15 @@ PC startup or an explicit local pairing action opens a two-minute pairing window
 
 Pairing uses a balanced SPAKE2-style exchange on libsodium's Ristretto255 prime-order group. Role-specific mask points are independent hash-to-group outputs from fixed protocol labels. The password scalar binds the code and both device identities. The derived pair key binds identities, both messages, and the shared secret. HMAC-SHA256 confirmation has distinct PC and phone labels.
 
-Each online pairing exchange consumes one of five attempts, including an exchange that a client abandons after receiving the PC's confirmation. A new window requires local user action or an app restart. Replacing the code invalidates in-flight exchanges from the previous window before key persistence. Both parties verify confirmation before storing the key; the phone waits for the PC's final acknowledgement.
+Each online pairing exchange consumes one of five attempts, including an exchange that a client abandons after receiving the PC's confirmation. A new window requires local user action or an app restart, with one exception: while the PC window is on screen and nobody has tried a code, an expired code is replaced up to four times. Replacing the code invalidates in-flight exchanges from the previous window before key persistence. Both parties verify confirmation before storing the key; the phone waits for the PC's final acknowledgement.
 
 **This is an application-specific PAKE implementation, not a claim of standards conformance or an audited SPAKE2 library. Independent protocol review and test vectors are release gates.** The primitive operations are from libsodium; protocol composition still needs review.
+
+## Finding the PC
+
+The PC announces its name, device ID and pairing port through Bonjour, and answers a UDP question on port 47821 from private addresses. Answers are no longer than questions, so the port cannot amplify traffic, and they never contain the code. Anyone on the home network can therefore learn that AudioWire is running, but still needs the code to pair.
+
+The iPhone camera is used only while the scanner is open. Images are read on the device and are not stored or sent.
 
 ## Returning connections
 

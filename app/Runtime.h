@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
+#include "Finder.h"
 #include "Settings.h"
 #include "core/Control.h"
 #include "core/Discovery.h"
@@ -10,11 +11,15 @@
 #include "core/Transport.h"
 #include <deque>
 #include <juce_events/juce_events.h>
+#include <map>
 #include <mutex>
 namespace aw {
 struct Snapshot {
     State state = State::idle;
     std::string peer, error, driver, route;
+    // The PC a connection attempt is in progress with; empty when there is none.
+    std::string connectingTo;
+    bool bonjourBlocked = false;
     std::vector<Device> devices;
     double latencyMs = 0, battery = -1;
     uint64_t packets = 0, rejected = 0, lost = 0;
@@ -31,6 +36,8 @@ class Runtime : private juce::Thread {
     void pairNew();
     void connect(Device, const std::string& code);
     void disconnect();
+    // Looks for PCs again from the start, for example after the app returns to the foreground.
+    void searchAgain();
     void forget(const std::string& id);
     void setControl(Control);
     void updateSettings(const Settings&);
@@ -43,6 +50,9 @@ class Runtime : private juce::Thread {
     }
     uint16_t udpPort() const {
         return udpPort_;
+    }
+    uint16_t probePort() const {
+        return probePort_;
     }
     std::string diagnostics() const;
     void process(const float* const*, float* const*, int);
@@ -64,6 +74,8 @@ class Runtime : private juce::Thread {
     void teardown(bool retry);
     void handleControl(const Control&);
     void publish();
+    void deviceFound(const Device&, bool byBonjour);
+    void answerProbes();
     void remember(Device);
     void sendJson(juce::StreamingSocket&, const juce::var&);
     juce::var readJson(juce::StreamingSocket&);
@@ -84,8 +96,13 @@ class Runtime : private juce::Thread {
     std::unique_ptr<KeyStore> keys_;
     std::unique_ptr<Discovery> discovery_;
     std::unique_ptr<juce::StreamingSocket> listener_, control_;
-    std::unique_ptr<juce::DatagramSocket> udp_;
-    uint16_t tcpPort_ = 0, udpPort_ = 0, remotePort_ = 0;
+    std::unique_ptr<juce::DatagramSocket> udp_, probe_;
+    std::unique_ptr<Finder> finder_;
+    struct Sighting {
+        std::optional<Device> bonjour, routed;
+    };
+    std::map<std::string, Sighting> sightings_;
+    uint16_t tcpPort_ = 0, udpPort_ = 0, probePort_ = 0, remotePort_ = 0;
     Device remote_;
     std::unique_ptr<Transport> transport_;
     std::unique_ptr<SecureTransport> audioSecure_, controlSecure_;

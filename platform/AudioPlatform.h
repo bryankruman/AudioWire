@@ -53,4 +53,12 @@ void openSoundSettings();
 void openPermissionSettings();
 MicPermission microphonePermissionStatus();
 void requestMicrophonePermission(std::function<void(bool)> completion);
+// Phone only. Opens the camera over the app and returns the pairing link from the PC's QR code. It handles
+// camera permission itself and does not call back when the user closes it.
+void scanPairingCode(void* nativeView, std::function<void(std::string)> found);
+struct ScreenInsets {
+    int top = 0, left = 0, bottom = 0, right = 0;
+};
+// Space taken by the notch, status bar and home indicator.
+ScreenInsets screenInsets(void* nativeView);
 } // namespace aw

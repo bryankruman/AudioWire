@@ -20,6 +20,11 @@ What stays is the part underneath: `connectRemotePeer(host, port)` and the AOO s
   10 has a system mDNS responder too, but driving it through the DNS-SD API adds Bonjour SDK
   dependencies; the header library avoids that.
 - iOS: `NWBrowser` (see `03-ios-app.md` iOS-4).
+- Bonjour does not cross subnets, so the phone also sends a small UDP question to port 47821 on private
+  addresses it can route to: its own subnet, the subnets of saved PCs, then common home subnets
+  (`core/Probe.*`, `app/Finder.*`). The PC answers private sources only, with its name, id and pairing
+  port. An answer is never longer than the question and never contains the pairing code. The search
+  pauses while connected.
 - Fallback when multicast is blocked (guest networks, client isolation): the phone can type the PC's
   IP shown in the tray app, or scan the QR code which embeds `ip:port:code`.
 
@@ -82,10 +87,10 @@ Idle ──user taps PC──► Pairing ──ok──► Connected
 
 ## Firewall and network requirements
 
-- Inbound on PC: UDP 5353 (mDNS), TCP pairing port, UDP AOO port — all opened by the installer for
+- Inbound on PC: UDP 5353 (mDNS), UDP 47821 (search from other subnets), TCP pairing port 47821, UDP AOO port — all opened by the installer for
   `AudioWire.exe` on Private networks. Document that "Public" network profile blocks discovery.
 - Wi-Fi tips shown in the app's help: 5 GHz preferred; disable "AP isolation"; phone and PC on the
-  same SSID/VLAN; mesh systems with client steering can cause 1–2 s dropouts on band switch.
+  same network, or on subnets the router connects; mesh systems with client steering can cause 1–2 s dropouts on band switch.
 
 ## Later (not v1)
 

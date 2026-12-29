@@ -3,6 +3,7 @@
 #import <Foundation/Foundation.h>
 #import <Network/Network.h>
 #include <arpa/inet.h>
+#include <dns_sd.h>
 #include <mutex>
 @interface AwResolver : NSObject <NSNetServiceDelegate>
 @property(nonatomic, strong) NSMutableDictionary<NSString*, NSNetService*>* services;
@@ -75,15 +76,17 @@ class NwBrowserDiscovery final : public Discovery {
     nw_browser_t browser_ = nullptr;
     AwResolver* resolver_ = nil;
     std::function<void(Device)> found_;
+    std::function<void(bool)> blocked_;
 
   public:
     ~NwBrowserDiscovery() override {
         stop();
     }
     void advertise(const Device&, uint16_t) override {}
-    void browse(std::function<void(Device)> found) override {
+    void browse(std::function<void(Device)> found, std::function<void(bool)> blocked) override {
         stop();
         found_ = std::move(found);
+        blocked_ = std::move(blocked);
         resolver_ = [AwResolver new];
         auto* self = this;
         resolver_.found = ^(NSDictionary* value) {
@@ -114,6 +117,13 @@ class NwBrowserDiscovery final : public Discovery {
                       [weakResolver remove:service];
               }
             });
+        nw_browser_set_state_changed_handler(browser_, ^(nw_browser_state_t state, nw_error_t error) {
+          // The browser waits with a policy error until Local Network access is allowed in Settings.
+          const bool denied = error && nw_error_get_error_domain(error) == nw_error_domain_dns &&
+                              nw_error_get_error_code(error) == kDNSServiceErr_PolicyDenied;
+          if (self->blocked_ && (denied || state == nw_browser_state_ready))
+              self->blocked_(denied);
+        });
         nw_browser_start(browser_);
     }
     void stop() override {
@@ -124,6 +134,7 @@ class NwBrowserDiscovery final : public Discovery {
         [resolver_ stop];
         resolver_ = nil;
         found_ = {};
+        blocked_ = {};
     }
 };
 std::unique_ptr<Discovery> makeDiscovery() {

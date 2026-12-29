@@ -138,6 +138,7 @@ Runtime::Runtime(Role r, Settings s, bool persist)
 }
 Runtime::~Runtime() {
     discovery_->stop();
+    finder_.reset();
     signalThreadShouldExit();
     notify();
     stopThread(-1);
@@ -149,50 +150,90 @@ void Runtime::start() {
         throw std::runtime_error("AudioWire could not open the Wi-Fi connection");
     udpPort_ = static_cast<uint16_t>(udp_->getBoundPort());
     if (role_ == Role::pc) {
-        constexpr int defaultTcpPort = 47821;
         listener_ = std::make_unique<juce::StreamingSocket>();
-        if (!((persist_ && listener_->createListener(defaultTcpPort)) || listener_->createListener(0)))
+        if (!((persist_ && listener_->createListener(fixedPort)) || listener_->createListener(0)))
             throw std::runtime_error("AudioWire could not listen for your iPhone");
         tcpPort_ = static_cast<uint16_t>(listener_->getBoundPort());
+        // Another program may own the port. Bonjour, the QR code and the shown address still work then.
+        probe_ = std::make_unique<juce::DatagramSocket>(false);
+        if (probe_->bindToPort(persist_ ? fixedPort : 0))
+            probePort_ = static_cast<uint16_t>(probe_->getBoundPort());
+        else
+            probe_.reset();
         pairNew();
         if (persist_)
             discovery_->advertise({settings_.id, settings_.name, "", tcpPort_}, udpPort_);
     } else {
         session_.discover();
         if (persist_)
-            discovery_->browse([this](Device d) {
-                std::lock_guard<std::mutex> lock(mutex_);
-                auto& devices = snapshot_.devices;
-                if (d.host.empty()) {
-                    devices.erase(std::remove_if(devices.begin(), devices.end(),
-                                                 [&](auto& old) { return old.id == d.id; }),
-                                  devices.end());
-                    return;
-                }
-                auto i =
-                    std::find_if(devices.begin(), devices.end(), [&](auto& old) { return old.id == d.id; });
-                if (i == devices.end())
-                    devices.push_back(d);
-                else
-                    *i = d;
-                for (auto& saved : settings_.paired)
-                    if (saved.id == d.id) {
-                        saved.name = d.name;
-                        saved.host = d.host;
-                        saved.port = d.port;
-                    }
-                commands_.push_back([this, d] {
-                    if (remote_.id == d.id) {
-                        remote_ = d;
-                        session_.networkAvailable(Session::Clock::now());
-                    }
-                });
-                notify();
-            });
+            discovery_->browse([this](Device d) { deviceFound(d, true); },
+                               [this](bool blocked) {
+                                   std::lock_guard<std::mutex> lock(mutex_);
+                                   snapshot_.bonjourBlocked = blocked;
+                               });
+        if (persist_) {
+            finder_ = std::make_unique<Finder>([this](const Device& d) { deviceFound(d, false); });
+            std::vector<std::string> hosts;
+            for (const auto& saved : settings_.paired)
+                hosts.push_back(saved.host);
+            finder_->start(std::move(hosts));
+        }
     }
     startThread();
     if (role_ == Role::phone && settings_.autoConnect && !settings_.paired.empty())
         connect(settings_.paired.front(), "");
+}
+void Runtime::deviceFound(const Device& d, bool byBonjour) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto& sighting = sightings_[d.id];
+    (byBonjour ? sighting.bonjour : sighting.routed) = d.host.empty() ? std::optional<Device>{} : d;
+    // An address that answered a question is known to be reachable from here, so it wins over Bonjour's.
+    const auto best = sighting.routed ? sighting.routed : sighting.bonjour;
+    auto& devices = snapshot_.devices;
+    auto i = std::find_if(devices.begin(), devices.end(), [&](auto& old) { return old.id == d.id; });
+    if (!best) {
+        sightings_.erase(d.id);
+        if (i != devices.end())
+            devices.erase(i);
+        return;
+    }
+    if (i == devices.end())
+        devices.push_back(*best);
+    else
+        *i = *best;
+    for (auto& saved : settings_.paired)
+        if (saved.id == best->id)
+            saved = *best;
+    commands_.push_back([this, d = *best] {
+        if (remote_.id == d.id && session_.state() == State::reconnecting) {
+            // Every answer means the PC is reachable now, so there is no reason to wait out the back-off.
+            remote_ = d;
+            session_.networkAvailable(Session::Clock::now());
+        }
+    });
+    notify();
+}
+void Runtime::answerProbes() {
+    std::array<char, 512> data{};
+    for (int i = 0; probe_ && i < 32 && probe_->waitUntilReady(true, 0) > 0; ++i) {
+        juce::String host;
+        int from = 0;
+        const int n = probe_->read(data.data(), static_cast<int>(data.size()), false, host, from);
+        if (n <= 0)
+            break;
+        const auto nonce = readProbe(data.data(), static_cast<size_t>(n));
+        const auto address = parseIpv4(host.toStdString());
+        // Only answer the home network. The answer is no longer than the question.
+        if (!nonce || !address || !(privateIpv4(*address) || (*address >> 24) == 127))
+            continue;
+        const auto own = settings();
+        const auto reply = makeProbeReply(*nonce, {own.id, own.name, "", tcpPort_});
+        probe_->write(host, from, reply.data(), static_cast<int>(reply.size()));
+    }
+}
+void Runtime::searchAgain() {
+    if (finder_)
+        finder_->restart();
 }
 void Runtime::pairNew() {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -207,6 +248,8 @@ void Runtime::pairNew() {
 }
 void Runtime::connect(Device d, const std::string& code) {
     std::lock_guard<std::mutex> lock(mutex_);
+    snapshot_.error.clear();
+    snapshot_.connectingTo = d.name.empty() ? "your PC" : d.name;
     commands_.push_back([this, d, code] {
         if (session_.state() == State::connected)
             teardown(false);
@@ -224,8 +267,13 @@ void Runtime::connect(Device d, const std::string& code) {
             if (code.empty() && !d.id.empty() && settings().autoConnect) {
                 session_.connected(Session::Clock::now());
                 session_.lost(Session::Clock::now());
+                std::lock_guard<std::mutex> l(mutex_);
+                snapshot_.peer = d.name;
             }
         }
+        publish();
+        std::lock_guard<std::mutex> l(mutex_);
+        snapshot_.connectingTo.clear();
     });
     notify();
 }
@@ -357,7 +405,7 @@ void Runtime::exactRead(juce::StreamingSocket& socket, void* target, int length)
     auto deadline = juce::Time::getMillisecondCounterHiRes() + 3000;
     while (done < length) {
         if (threadShouldExit() || juce::Time::getMillisecondCounterHiRes() > deadline)
-            throw std::runtime_error("Connection timed out. Check that both devices are on the same Wi-Fi.");
+            throw std::runtime_error("The connection timed out. Check that both devices are on your home network.");
         int ready = socket.waitUntilReady(true, 50);
         if (ready < 0)
             throw std::runtime_error("Connection closed");
@@ -512,7 +560,8 @@ void Runtime::clientHandshake(const Device& pc, const std::string& code) {
     auto socket = std::make_unique<juce::StreamingSocket>();
     if (!socket->connect(str(pc.host), pc.port, 2000))
         throw std::runtime_error(
-            "PC not found. Make sure AudioWire is running and both devices are on the same Wi-Fi.");
+            "Couldn't reach your PC. Check that AudioWire is open on it and that your iPhone is on your "
+            "home Wi-Fi.");
     auto own = settings();
     const auto phoneNonce = randomKey();
     const bool pairing = !code.empty();
@@ -721,6 +770,9 @@ void Runtime::run() {
                 std::lock_guard<std::mutex> l(mutex_);
                 snapshot_.error = e.what();
             }
+        answerProbes();
+        if (finder_)
+            finder_->setPaused(session_.state() == State::connected);
         if (listener_ && listener_->waitUntilReady(true, 0) > 0) {
             std::unique_ptr<juce::StreamingSocket> accepted(listener_->waitForNextConnection());
             if (accepted)
@@ -848,6 +900,10 @@ std::string Runtime::diagnostics() const {
            "\nLost audio blocks: " + std::to_string(s.lost) +
            "\nAudio reserve: " + std::to_string(s.bufferMs) +
            " ms\nQuality: " + std::to_string(static_cast<int>(own.quality)) +
+           "\nFinding PCs on other subnets: " +
+           (role_ == Role::pc ? (probePort_ ? "answering on UDP " + std::to_string(probePort_)
+                                            : std::string("unavailable, port in use"))
+                              : std::to_string(s.devices.size()) + " PC(s) found") +
            "\nNo pairing codes or stored keys are included.\n";
 }
 int runNetworkTest() {
@@ -905,6 +961,28 @@ int runNetworkTest() {
             return juce::JSON::parse(
                 juce::String::fromUTF8(reinterpret_cast<const char*>(b.data()), static_cast<int>(n)));
         };
+        {
+            // Routed discovery: a well-formed question gets the PC's identity and never its code.
+            juce::DatagramSocket asker(false);
+            require(asker.bindToPort(0) && pc.probePort(), "discovery socket bind");
+            const auto nonce = randomId();
+            auto question = makeProbe(nonce);
+            auto broken = question;
+            broken[0] ^= 1;
+            asker.write("127.0.0.1", pc.probePort(), broken.data(), static_cast<int>(broken.size()));
+            require(asker.waitUntilReady(true, 200) == 0, "malformed discovery question answered");
+            asker.write("127.0.0.1", pc.probePort(), question.data(), static_cast<int>(question.size()));
+            require(asker.waitUntilReady(true, 2000) > 0, "discovery question not answered");
+            std::array<char, 512> data{};
+            const int n = asker.read(data.data(), static_cast<int>(data.size()), false);
+            const auto found = readProbeReply(data.data(), static_cast<size_t>(std::max(0, n)), nonce);
+            require(found && found->id == settings.id && found->name == settings.name &&
+                        found->port == pc.tcpPort(),
+                    "discovery answer mismatch");
+            require(std::string(data.data(), static_cast<size_t>(n)).find(pc.pairingCode()) ==
+                        std::string::npos,
+                    "discovery answer contains the pairing code");
+        }
         const auto originalCode = pc.pairingCode();
         for (int attempt = 0; attempt < 5; ++attempt) {
             juce::StreamingSocket attacker;
@@ -1067,7 +1145,7 @@ int runNetworkTest() {
         phone.forget(settings.id);
         require(waitFor([&] { return pc.settings().paired.empty() && phone.settings().paired.empty(); }),
                 "forget failed");
-        std::cout << "PASS: aborted PAKE attempt limit, wrong code, replaced/expired in-flight codes, single phone, mutual pairing, encrypted "
+        std::cout << "PASS: routed discovery, aborted PAKE attempt limit, wrong code, replaced/expired in-flight codes, single phone, mutual pairing, encrypted "
                      "controls and bidirectional UDP Opus, live mute/unmute, spoof rejection, disconnect, "
                      "stored-key and automatic reconnect, forget\n";
         return 0;

@@ -194,4 +194,8 @@ void requestMicrophonePermission(std::function<void(bool)> completion) {
     if (completion)
         completion(true);
 }
+void scanPairingCode(void*, std::function<void(std::string)>) {}
+ScreenInsets screenInsets(void*) {
+    return {};
+}
 } // namespace aw

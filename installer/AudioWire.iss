@@ -62,8 +62,8 @@ Root: HKCR; Subkey: "audiowire"; ValueType: string; ValueData: "URL:AudioWire pa
 Root: HKCR; Subkey: "audiowire"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
 Root: HKCR; Subkey: "audiowire\shell\open\command"; ValueType: string; ValueData: """{app}\AudioWire.exe"" ""%1"""
 [Run]
-Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""AudioWire audio"" dir=in action=allow program=""{app}\AudioWire.exe"" enable=yes profile=private protocol=UDP remoteip=LocalSubnet"; Flags: runhidden waituntilterminated
-Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""AudioWire pairing"" dir=in action=allow program=""{app}\AudioWire.exe"" enable=yes profile=private protocol=TCP remoteip=LocalSubnet"; Flags: runhidden waituntilterminated
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""AudioWire audio"" dir=in action=allow program=""{app}\AudioWire.exe"" enable=yes profile=private protocol=UDP remoteip=LocalSubnet,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"; Flags: runhidden waituntilterminated
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""AudioWire pairing"" dir=in action=allow program=""{app}\AudioWire.exe"" enable=yes profile=private protocol=TCP remoteip=LocalSubnet,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"; Flags: runhidden waituntilterminated
 Filename: "{app}\AudioWire.exe"; Description: "Open AudioWire"; Flags: nowait postinstall skipifsilent runasoriginaluser
 [UninstallRun]
 Filename: "{app}\AudioWireDriverSetup.exe"; Parameters: "cleanup-startup"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveAudioWireAutostart"

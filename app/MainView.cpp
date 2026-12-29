@@ -2,374 +2,897 @@
 #include "MainView.h"
 #include <cmath>
 namespace aw {
+using ui::Action;
+using ui::Icon;
+using ui::Row;
+using ui::Weight;
+using Trailing = ui::Row::Trailing;
 namespace {
-juce::Colour bg{0xff10151c}, panel{0xff19212d}, line{0xff2b3544}, accent{0xff73dfbf}, text{0xffedf3f8},
-    muted{0xff98a8ba};
-void label(juce::Graphics& g, juce::String s, juce::Rectangle<int> r, float size, juce::Colour colour,
-           bool bold = false) {
-    g.setColour(colour);
-    g.setFont(juce::Font(size, bold ? juce::Font::bold : juce::Font::plain));
-    g.drawFittedText(s, r, juce::Justification::centredLeft, 2);
+constexpr int headerHeight = 60, sideMargin = 20, maxContentWidth = 480;
+const auto centred = juce::Justification::centredTop;
+struct QualityChoice {
+    Quality value;
+    const char *title, *detail;
+};
+constexpr QualityChoice qualities[] = {
+    {Quality::balanced, "Balanced", "Best for everyday calls and listening."},
+    {Quality::high, "High", "Clearer sound. Needs strong Wi-Fi."},
+    {Quality::maximum, "Maximum", "Uncompressed sound. Needs very strong Wi-Fi."},
+    {Quality::voice, "Voice", "Uses the least battery and data."},
+};
+const char* modeName(Mode m) {
+    return m == Mode::speakerphone ? "Speakerphone" : m == Mode::speaker ? "Speaker only" : "Mic only";
+}
+juce::String spacedCode(const std::string& code) {
+    const juce::String c(code);
+    return c.length() == 6 ? c.substring(0, 3) + "  " + c.substring(3) : c;
+}
+double nowMs() {
+    return juce::Time::getMillisecondCounterHiRes();
 }
 } // namespace
-AwLookAndFeel::AwLookAndFeel() {
-    setTheme(juce::Desktop::getInstance().isDarkModeActive());
+
+void MainView::Body::paint(juce::Graphics& g) {
+    g.setColour(ui::theme().card);
+    for (const auto& card : cards)
+        g.fillRoundedRectangle(card.toFloat(), 18);
 }
-void AwLookAndFeel::setTheme(bool dark) {
-    bg = juce::Colour(dark ? 0xff10151c : 0xfff5f7fa);
-    panel = juce::Colour(dark ? 0xff19212d : 0xffffffff);
-    line = juce::Colour(dark ? 0xff2b3544 : 0xffd7dee8);
-    accent = juce::Colour(dark ? 0xff73dfbf : 0xff167d63);
-    text = juce::Colour(dark ? 0xffedf3f8 : 0xff172332);
-    muted = juce::Colour(dark ? 0xff98a8ba : 0xff5e7187);
-    setColour(juce::TextButton::buttonColourId, panel);
-    setColour(juce::TextButton::textColourOffId, text);
-    setColour(juce::ComboBox::backgroundColourId, panel);
-    setColour(juce::ComboBox::outlineColourId, line);
-    setColour(juce::ComboBox::textColourId, text);
-    setColour(juce::PopupMenu::backgroundColourId, panel);
-    setColour(juce::PopupMenu::textColourId, text);
-    setColour(juce::TextEditor::backgroundColourId, panel);
-    setColour(juce::TextEditor::textColourId, text);
-    setColour(juce::TextEditor::outlineColourId, line);
-    setColour(juce::ToggleButton::textColourId, text);
-    setColour(juce::ToggleButton::tickColourId, accent);
-    setColour(juce::ToggleButton::tickDisabledColourId, muted);
-    setColour(juce::Slider::thumbColourId, accent);
-    setColour(juce::Slider::trackColourId, accent);
-    setColour(juce::Label::textColourId, text);
-    setColour(juce::Slider::textBoxTextColourId, text);
-    setColour(juce::Slider::textBoxBackgroundColourId, panel);
-    setColour(juce::Slider::textBoxOutlineColourId, line);
-}
-void AwLookAndFeel::drawButtonBackground(juce::Graphics& g, juce::Button& b, const juce::Colour& colour,
-                                         bool over, bool down) {
-    auto r = b.getLocalBounds().toFloat().reduced(1);
-    g.setColour(colour.brighter(down ? 0.12f : over ? 0.07f : 0.0f));
-    g.fillRoundedRectangle(r, 12);
-    g.setColour(line);
-    g.drawRoundedRectangle(r, 12, 1);
-}
+
 MainView::MainView(Runtime& runtime, AudioPlatform* audio, bool phone)
-    : runtime_(runtime), audio_(audio), phone_(phone) {
+    : runtime_(runtime), audio_(audio), phone_(phone),
+      mode_({{"Speakerphone", Icon::wave}, {"Speaker only", Icon::speaker}, {"Mic only", Icon::microphone}}),
+      allSound_("Use iPhone for all PC sound", "Makes the iPhone the default speaker and microphone in Windows.",
+                Trailing::toggle),
+      mirror_("Also play on this PC", "Keeps the PC's own speakers on.", Trailing::toggle),
+      sound_("Windows sound settings", {}, Trailing::chevron),
+      autoConnect_("Reconnect automatically",
+                   phone ? "Connects to your PC when it is available." : "Lets a paired iPhone come back by itself.",
+                   Trailing::toggle),
+      background_("Keep playing in the background", "Sound continues when you switch apps or lock the iPhone.",
+                  Trailing::toggle),
+      aec_("Echo cancellation", "Stops callers hearing themselves in speakerphone mode.", Trailing::toggle),
+      mix_("Mix with other apps", "Plays alongside music and videos on this iPhone.", Trailing::toggle),
+      force44100_("Use 44.1 kHz", "Only needed for some external speakers.", Trailing::toggle),
+      autostart_("Start with Windows", "AudioWire waits quietly in the notification area.", Trailing::toggle),
+      notifications_("Show notifications", "Tells you when your iPhone connects.", Trailing::toggle),
+      autoRevert_("Restore PC sound on disconnect", "Switches Windows back to its previous speakers.",
+                  Trailing::toggle),
+      permission_("iPhone permissions", "Microphone, camera and local network.", Trailing::chevron),
+      source_("Source code and license", "GPLv3 with App Store permission. Based on SonoBus by Jesse Chappell.",
+              Trailing::chevron) {
+    juce::LookAndFeel::setDefaultLookAndFeel(&look_);
     setLookAndFeel(&look_);
-    setSize(540, 900);
-    auto add = [&](juce::Component& c, const char* description) {
-        addAndMakeVisible(c);
-        c.setTitle(description);
-        c.setDescription(description);
-    };
-    add(home_, "Connection");
-    add(settingsButton_, "Settings");
-    add(diagnosticsButton_, "Diagnostics");
-    add(action_, "Connect or disconnect");
-    add(connect_, "Connect to selected PC");
-    add(devices_, "Available PCs");
-    add(mode_, "Speakerphone, speaker only or microphone only");
-    add(mute_, "Mute microphone");
-    add(volume_, "iPhone speaker volume");
-    add(address_, "PC address or AudioWire pairing link");
-    add(code_, "Six digit pairing code");
-    add(allSound_, "Use iPhone for all PC sound");
-    add(sound_, "Open Windows Sound settings");
-    add(error_, "Connection help");
-    add(subtitle_, "Connection status");
-    add(pairHint_, "Pairing help");
-    add(copy_, "Copy diagnostics");
-    add(source_, "Open source and licence");
-    add(viewport_, "Settings");
-    viewport_.setViewedComponent(&settingsContent_, false);
-    viewport_.setScrollBarsShown(true, false);
-    for (auto* c : std::initializer_list<juce::Component*>{&name_, &quality_, &reserve_, &paired_, &forget_,
-                                                           &capture_, &mix_, &background_, &aec_, &autostart_,
-                                                           &mirror_, &autoRevert_, &force44100_,
-                                                           &autoConnect_, &notifications_, &permission_}) {
-        settingsContent_.addAndMakeVisible(c);
-        c->setTitle(c == &name_                      ? "Display name"
-                    : c == &quality_                 ? "Audio quality"
-                    : c == &reserve_                 ? "Latency versus stability"
-                    : c == &paired_                  ? "Saved devices"
-                    : c == &capture_                 ? "PC speakers to capture"
-                    : c == &forget_                  ? "Forget selected device"
-                    : dynamic_cast<juce::Button*>(c) ? dynamic_cast<juce::Button*>(c)->getButtonText()
-                                                     : c->getName());
+    setOpaque(true);
+    dark_ = juce::Desktop::getInstance().isDarkModeActive();
+    addAndMakeVisible(viewport_);
+    viewport_.setViewedComponent(&body_, false);
+    viewport_.setScrollBarsShown(!phone_, false, true, false);
+    viewport_.setScrollBarThickness(6);
+    addChildComponent(settingsButton_);
+    addChildComponent(backButton_);
+    for (juce::Component* c : std::initializer_list<juce::Component*>{
+             &scan_, &connect_, &searchAgain_, &newCode_, &stop_, &allowNetwork_, &codeEntry_, &address_, &qr_,
+             &countdown_, &badge_, &mode_, &volume_, &mute_, &disconnect_, &inputMeter_, &outputMeter_, &allSound_,
+             &mirror_, &sound_, &name_, &autoConnect_, &background_, &aec_, &mix_, &force44100_, &autostart_,
+             &notifications_, &autoRevert_, &permission_, &source_, &capture_, &reserve_, &copy_})
+        body_.addChildComponent(c);
+    for (const auto& q : qualities) {
+        quality_.push_back(std::make_unique<Row>(q.title, q.detail, Trailing::choice));
+        auto* choice = quality_.back().get();
+        body_.addChildComponent(choice);
+        choice->onClick = [this, choice] {
+            for (auto& other : quality_)
+                other->setToggleState(other.get() == choice, juce::dontSendNotification);
+            saveSettings();
+        };
     }
-    mode_.addItem("Speakerphone", 1);
-    mode_.addItem("Speaker only", 2);
-    mode_.addItem("Mic only", 3);
-    quality_.addItem("Balanced - everyday calls and listening", 1);
-    quality_.addItem("High - clearer sound on strong Wi-Fi", 2);
-    quality_.addItem("Max - uncompressed, needs strong Wi-Fi", 3);
-    quality_.addItem("Voice - low power mode", 4);
-    capture_.setTextWhenNothingSelected("Automatic - AudioWire or PC speakers");
-    devices_.setTextWhenNothingSelected("Select your PC");
-    paired_.setTextWhenNothingSelected("No saved devices");
-    name_.setTextToShowWhenEmpty("Device display name", muted);
-    address_.setTextToShowWhenEmpty("PC address, host:port or pairing link", muted);
-    code_.setTextToShowWhenEmpty("6-digit code from your PC", muted);
-    code_.setInputRestrictions(6, "0123456789");
-    code_.setKeyboardType(juce::TextInputTarget::numericKeyboard);
-    code_.setPasswordCharacter(0);
+    qr_.setTitle("Pairing QR code");
+    volume_.setTitle("iPhone volume");
+    reserve_.setTitle("Latency versus stability");
+    capture_.setTitle("PC sound to send");
+    name_.setTitle(phone_ ? "Name shown on your PC" : "Name shown on your iPhone");
+    address_.setTitle("PC address");
+    inputMeter_.setTitle("Sending level");
+    outputMeter_.setTitle("Receiving level");
+
+    for (auto* editor : {&name_, &address_}) {
+        editor->setFont(ui::font(17));
+        editor->setIndents(14, 0);
+        editor->setJustification(juce::Justification::centredLeft);
+    }
+    address_.setKeyboardType(juce::TextInputTarget::urlKeyboard);
+    for (auto* slider : {&volume_, &reserve_}) {
+        slider->setSliderStyle(juce::Slider::LinearHorizontal);
+        slider->setTextBoxStyle(juce::Slider::NoTextBox, true, 0, 0);
+        slider->setViewportIgnoreDragFlag(true);
+        slider->setMouseDragSensitivity(200);
+    }
     volume_.setRange(0, 1, 0.01);
-    volume_.setValue(0.8);
-    volume_.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
     reserve_.setRange(0, 100, 1);
-    reserve_.setTextBoxStyle(juce::Slider::TextBoxRight, false, 65, 30);
-    reserve_.textFromValueFunction = [](double v) {
-        return v == 0 ? juce::String("Auto") : juce::String(static_cast<int>(v)) + " ms";
-    };
-    auto s = runtime_.settings();
-    loading_ = true;
-    name_.setText(s.name, false);
-    mode_.setSelectedId(static_cast<int>(s.mode) + 1);
-    quality_.setSelectedId(static_cast<int>(s.quality) + 1);
-    reserve_.setValue(s.bufferMs);
-    reserve_.updateText();
-    notifications_.setToggleState(s.notifications, juce::dontSendNotification);
-    mix_.setToggleState(s.audio.mix, juce::dontSendNotification);
-    aec_.setToggleState(s.audio.aec, juce::dontSendNotification);
-    background_.setToggleState(s.audio.background, juce::dontSendNotification);
-    autostart_.setToggleState(s.autostart, juce::dontSendNotification);
-    mirror_.setToggleState(s.audio.mirror, juce::dontSendNotification);
-    autoRevert_.setToggleState(s.autoRevert, juce::dontSendNotification);
-    force44100_.setToggleState(s.audio.force44100, juce::dontSendNotification);
-    autoConnect_.setToggleState(s.autoConnect, juce::dontSendNotification);
-    loading_ = false;
-    home_.onClick = [this] { page(0); };
+
     settingsButton_.onClick = [this] {
-        refreshPaired();
-        page(1);
+        loadSettings();
+        open(Page::settings);
     };
-    diagnosticsButton_.onClick = [this] { page(2); };
-    action_.onClick = [this] {
-        auto s = runtime_.snapshot();
-        if (phone_ && s.state == State::connected) {
-            const auto safe = juce::Component::SafePointer<MainView>(this);
-            juce::AlertWindow::showOkCancelBox(
-                juce::AlertWindow::QuestionIcon, "Disconnect AudioWire?",
-                "PC sound and your microphone will stop streaming.", "Disconnect", "Keep connected", nullptr,
-                juce::ModalCallbackFunction::create(
-                    [safe](int result) {
-                        if (result && safe)
-                            safe->runtime_.disconnect();
-                    }));
-        } else if (s.state == State::connected || s.state == State::reconnecting)
-            runtime_.disconnect();
-        else if (phone_)
-            connect();
-        else {
-            runtime_.pairNew();
-            showPairing();
-        }
+    backButton_.onClick = [this] {
+        if (page_ == Page::settings && name_.getText().toStdString() != runtime_.settings().name)
+            saveSettings();
+        open(Page::home);
     };
-    connect_.onClick = [this] { connect(); };
-    code_.onReturnKey = [this] { connect(); };
-    address_.onReturnKey = [this] { connect(); };
+    scan_.onClick = [this] { scan(); };
+    searchAgain_.onClick = [this] {
+        searchStarted_ = nowMs();
+        runtime_.searchAgain();
+        dirty_ = true;
+    };
+    allowNetwork_.onClick = [] { openPermissionSettings(); };
+    connect_.onClick = [this] { page_ == Page::address ? submitAddress() : submitCode(); };
+    codeEntry_.onComplete = [this] { submitCode(); };
+    address_.onReturnKey = [this] { submitAddress(); };
+    newCode_.onClick = [this] {
+        renewals_ = 0;
+        runtime_.pairNew();
+        dirty_ = true;
+    };
+    stop_.onClick = [this] { runtime_.disconnect(); };
+    disconnect_.onClick = [this] { runtime_.disconnect(); };
     mute_.onClick = [this] {
-        runtime_.setControl({ControlKind::mute, mute_.getToggleState() ? 1.0 : 0.0, {}});
+        runtime_.setControl({ControlKind::mute, runtime_.snapshot().muted ? 0.0 : 1.0, {}});
     };
     volume_.onValueChange = [this] { runtime_.setControl({ControlKind::volume, volume_.getValue(), {}}); };
-    mode_.onChange = [this] {
-        if (!loading_)
-            saveSettings();
-    };
-    quality_.onChange = [this] {
-        if (!loading_)
-            saveSettings();
-    };
-    for (auto* b : {&mix_, &background_, &aec_, &autostart_, &mirror_, &autoRevert_, &force44100_,
-                    &autoConnect_, &notifications_})
-        b->onClick = [this] { saveSettings(); };
-    reserve_.onDragEnd = [this] { saveSettings(); };
-    name_.onReturnKey = [this] { saveSettings(); };
-    name_.onFocusLost = [this] {
-        if (name_.getText().toStdString() != runtime_.settings().name)
-            saveSettings();
-    };
-    capture_.onChange = [this] {
-        if (!loading_)
-            saveSettings();
+    mode_.onChange = [this](int index) {
+        auto s = runtime_.settings();
+        s.mode = s.audio.mode = static_cast<Mode>(index);
+        runtime_.updateSettings(s);
+        dirty_ = true;
     };
     allSound_.onClick = [this] {
-        if (audio_) {
-            const bool enabled = allSound_.getToggleState();
-            const bool ok = audio_->useAsDefault(enabled);
-            allSoundApplied_ = enabled && ok;
-            allSound_.setToggleState(allSoundApplied_, juce::dontSendNotification);
-            auto s = runtime_.settings();
-            s.allSound = allSoundApplied_;
-            runtime_.updateSettings(s);
-        }
+        if (!audio_)
+            return;
+        const bool enabled = allSound_.getToggleState(), applied = audio_->useAsDefault(enabled) && enabled;
+        allSound_.setToggleState(applied, juce::dontSendNotification);
+        auto s = runtime_.settings();
+        s.allSound = applied;
+        runtime_.updateSettings(s);
     };
+    for (auto* toggle : {&autoConnect_, &background_, &aec_, &mix_, &force44100_, &autostart_, &notifications_,
+                         &mirror_, &autoRevert_})
+        toggle->onClick = [this] { saveSettings(); };
     sound_.onClick = [] { openSoundSettings(); };
+    permission_.onClick = [] { openPermissionSettings(); };
+    source_.onClick = [] { juce::URL("https://github.com/bryankruman/AudioWire").launchInDefaultBrowser(); };
     copy_.onClick = [this] {
         juce::SystemClipboard::copyTextToClipboard(runtime_.diagnostics());
         copy_.setButtonText("Copied");
     };
-    permission_.onClick = [] { openPermissionSettings(); };
-    source_.onClick = [] { juce::URL("https://github.com/bryankruman/AudioWire").launchInDefaultBrowser(); };
-    forget_.onClick = [this] {
-        auto s = runtime_.settings();
-        int i = paired_.getSelectedId() - 1;
-        if (i >= 0 && i < static_cast<int>(s.paired.size())) {
-            runtime_.forget(s.paired[static_cast<size_t>(i)].id);
-            const auto safe = juce::Component::SafePointer<MainView>(this);
-            juce::Timer::callAfterDelay(150, [safe] {
-                if (safe)
-                    safe->refreshPaired();
-            });
-        }
+    name_.onReturnKey = [this] {
+        saveSettings();
+        name_.giveAwayKeyboardFocus();
     };
+    name_.onFocusLost = [this] {
+        if (name_.getText().toStdString() != runtime_.settings().name)
+            saveSettings();
+    };
+    reserve_.onValueChange = [this] { updateLive(current()); };
+    reserve_.onDragEnd = [this] { saveSettings(); };
+    capture_.addItem("Automatic", 1);
     if (audio_ && !phone_) {
-        capture_.addItem("Automatic - AudioWire or PC speakers", 1);
-        int i = 2;
-        for (auto d : audio_->captureDevices())
-            capture_.addItem(d.name, i++);
-        capture_.setSelectedId(1);
+        int id = 2;
+        for (const auto& d : audio_->captureDevices())
+            capture_.addItem(d.name, id++);
     }
-    refreshPaired();
-    page(0);
-    timerCallback();
-    startTimerHz(15);
+    capture_.onChange = [this] { saveSettings(); };
+    loadSettings();
+    searchStarted_ = nowMs();
+    applyTheme(dark_);
+    setSize(480, 780);
+    refresh();
+    startTimerHz(20);
 }
 MainView::~MainView() {
     stopTimer();
+    juce::LookAndFeel::setDefaultLookAndFeel(nullptr);
     setLookAndFeel(nullptr);
 }
-void MainView::refreshPaired() {
-    auto s = runtime_.settings();
-    paired_.clear();
-    int i = 1;
-    for (auto& d : s.paired)
-        paired_.addItem(d.name, i++);
-    if (i > 1)
-        paired_.setSelectedId(1);
+
+Snapshot MainView::current() const {
+    return preview_ ? preview_->snapshot : runtime_.snapshot();
 }
-void MainView::page(int p) {
-    page_ = p;
-    for (auto* c :
-         std::initializer_list<juce::Component*>{&action_, &connect_, &devices_, &mode_, &mute_, &volume_,
-                                                 &address_, &code_, &allSound_, &sound_, &pairHint_})
-        c->setVisible(p == 0);
-    devices_.setVisible(p == 0 && phone_);
-    address_.setVisible(p == 0 && phone_);
-    code_.setVisible(p == 0 && phone_);
-    connect_.setVisible(p == 0 && phone_);
-    allSound_.setVisible(p == 0 && !phone_);
-    sound_.setVisible(p == 0 && !phone_);
-    viewport_.setVisible(p == 1);
-    copy_.setVisible(p == 2);
-    source_.setVisible(p == 1 || p == 2);
+std::vector<Device> MainView::paired() const {
+    return preview_ ? preview_->paired : runtime_.settings().paired;
+}
+std::string MainView::code() const {
+    return preview_ ? preview_->code : runtime_.pairingCode();
+}
+void MainView::preview(Preview p, Page page, bool dark) {
+    stopTimer();
+    preview_ = std::move(p);
+    page_ = page;
+    chosen_ = preview_->snapshot.devices.empty() ? Device{} : preview_->snapshot.devices.front();
+    searchStarted_ = nowMs();
+    dark_ = dark;
+    applyTheme(dark);
+    resetScroll_ = true;
+    refresh();
+    // Let the smoothed meters settle at the preview level.
+    for (int i = 0; i < 30; ++i)
+        updateLive(current());
+}
+void MainView::applyTheme(bool dark) {
+    look_.applyTheme(dark);
+    for (auto* editor : {&name_, &address_}) {
+        editor->applyColourToAllText(ui::theme().text, true);
+        editor->setTextToShowWhenEmpty(editor == &name_ ? "Name" : "192.168.1.20", ui::theme().muted);
+    }
+    codeEntry_.refreshColours();
+    sendLookAndFeelChange();
+    dirty_ = true;
+    repaint();
+}
+void MainView::paint(juce::Graphics& g) {
+    g.fillAll(ui::theme().background);
+    auto header = getLocalBounds().withTrimmedTop(insets_.top).withHeight(headerHeight);
+    if (page_ == Page::home) {
+        const int left = viewport_.getX() + (viewport_.getWidth() - width_) / 2;
+        const juce::Rectangle<float> mark(static_cast<float>(left), static_cast<float>(header.getCentreY() - 17), 34,
+                                          34);
+        g.setColour(ui::theme().accent);
+        g.fillRoundedRectangle(mark, 10);
+        ui::drawIcon(g, Icon::wave, mark.reduced(6), ui::theme().onAccent, 2.2f);
+        g.setColour(ui::theme().text);
+        g.setFont(ui::font(20, Weight::bold));
+        g.drawText("AudioWire", header.withLeft(left + 46), juce::Justification::centredLeft);
+    } else {
+        g.setColour(ui::theme().text);
+        g.setFont(ui::font(17, Weight::medium));
+        g.drawText(page_ == Page::settings  ? "Settings"
+                   : page_ == Page::address ? "Connect by address"
+                                            : "Pair with your PC",
+                   header, juce::Justification::centred);
+    }
+}
+void MainView::resized() {
+    viewport_.setBounds(getLocalBounds()
+                            .withTrimmedTop(insets_.top + headerHeight)
+                            .withTrimmedLeft(insets_.left)
+                            .withTrimmedRight(insets_.right));
+    layout();
+}
+void MainView::open(Page page) {
+    page_ = page;
+    localError_.clear();
+    forgetting_.clear();
+    copy_.setButtonText("Copy diagnostics");
+    resetScroll_ = dirty_ = true;
+}
+void MainView::refresh() {
+    layout();
+    updateLive(current());
+    signature_ = signature(current());
+    dirty_ = false;
+    repaint();
+}
+
+// ---- Layout ----------------------------------------------------------------------------------------------
+void MainView::show(juce::Component& c) {
+    shown_.add(&c);
+    c.setVisible(true);
+}
+void MainView::text(const juce::String& s, float size, Weight weight, Tone tone, juce::Justification j,
+                    int gapAfter) {
+    if (textsUsed_ == texts_.size()) {
+        texts_.add(new ui::Text());
+        body_.addAndMakeVisible(texts_.getLast());
+    }
+    auto* t = texts_[textsUsed_++];
+    t->set(s, size, weight, tone, j);
+    show(*t);
+    const int height = t->heightFor(width_);
+    t->setBounds(x_, y_, width_, height);
+    y_ += height + gapAfter;
+}
+void MainView::section(const juce::String& title) {
+    y_ += 8;
+    text(title, 13, Weight::medium, Tone::muted, juce::Justification::topLeft, 8);
+}
+void MainView::place(juce::Component& c, int height, int gapAfter) {
+    show(c);
+    c.setBounds(x_, y_, width_, height);
+    y_ += height + gapAfter;
+}
+void MainView::beginCard() {
+    cardTop_ = y_;
+}
+void MainView::endCard(int gapAfter) {
+    if (y_ > cardTop_)
+        body_.cards.push_back({x_, cardTop_, width_, y_ - cardTop_});
+    y_ += gapAfter;
+}
+void MainView::inCard(juce::Component& c, int height, int sideInset) {
+    show(c);
+    c.setBounds(x_ + sideInset, y_, width_ - sideInset * 2, height);
+    y_ += height;
+}
+Row& MainView::row() {
+    if (rows_.used == rows_.items.size()) {
+        rows_.items.add(new Row());
+        body_.addChildComponent(rows_.items.getLast());
+    }
+    auto& r = *rows_.items[rows_.used++];
+    r.onClick = nullptr;
+    r.setEnabled(true);
+    return r;
+}
+void MainView::addRow(Row& r) {
+    r.setDivider(y_ > cardTop_);
+    inCard(r, r.heightFor(width_));
+}
+void MainView::layout() {
+    const int outer = viewport_.getWidth();
+    if (outer <= 0)
+        return;
+    const auto s = current();
+    const int previousScroll = viewport_.getViewPositionY();
+    shown_.clear();
+    body_.cards.clear();
+    textsUsed_ = rows_.used = 0;
+    countdownText_ = reserveText_ = statsText_ = routeText_ = nullptr;
+    width_ = std::min(maxContentWidth, outer - sideMargin * 2);
+    x_ = (outer - width_) / 2;
+    y_ = 8;
+    settingsButton_.setVisible(page_ == Page::home);
+    backButton_.setVisible(page_ != Page::home);
+    const int headerY = insets_.top + (headerHeight - 48) / 2;
+    settingsButton_.setBounds(viewport_.getX() + x_ + width_ - 44, headerY, 48, 48);
+    backButton_.setBounds(viewport_.getX() + x_ - 4, headerY, 48, 48);
+    switch (page_) {
+    case Page::home:
+        layoutHome(s);
+        break;
+    case Page::code:
+        layoutCode(s);
+        break;
+    case Page::address:
+        layoutAddress(s);
+        break;
+    case Page::settings:
+        layoutSettings(s);
+        break;
+    }
+    // Hidden only now, so a text box that stays on screen keeps its focus and the keyboard stays open.
+    for (auto* child : body_.getChildren())
+        if (!shown_.contains(child))
+            child->setVisible(false);
+    body_.setSize(outer, std::max(viewport_.getHeight(), y_ + insets_.bottom + 12));
+    viewport_.setViewPosition(0, resetScroll_ ? 0 : previousScroll);
+    resetScroll_ = false;
+    body_.repaint();
+}
+void MainView::layoutNotice(const Snapshot& s) {
+    const auto message = localError_.empty() ? s.error : localError_;
+    if (message.empty())
+        return;
+    beginCard();
+    auto& r = row();
+    r.set(s.state == State::connected ? "Good to know" : "Something needs attention", message, Trailing::text,
+          Icon::warning, "Dismiss");
+    r.setDanger(true);
+    r.onClick = [this] {
+        localError_.clear();
+        runtime_.reportError("");
+        dirty_ = true;
+    };
+    addRow(r);
+    endCard(18);
+}
+void MainView::layoutHome(const Snapshot& s) {
+    if (s.state == State::connected)
+        layoutConnected(s);
+    else if (phone_)
+        layoutPhoneSetup(s);
+    else
+        layoutPcSetup(s);
+}
+void MainView::layoutPhoneSetup(const Snapshot& s) {
+    const auto saved = paired();
+    if (!s.connectingTo.empty() || s.state == State::reconnecting) {
+        const bool connecting = !s.connectingTo.empty();
+        const auto name = connecting ? s.connectingTo : s.peer.empty() ? std::string("your PC") : s.peer;
+        y_ += 4;
+        badge_.set(ui::Badge::Look::busy, Icon::monitor);
+        place(badge_, 104, 14);
+        text((connecting ? "Connecting to " : "Waiting for ") + juce::String(name), 24, Weight::bold, Tone::normal,
+             centred, 6);
+        text(connecting ? "This only takes a moment."
+                        : "AudioWire connects by itself as soon as your PC answers.",
+             15, Weight::regular, Tone::muted, centred, 16);
+        if (!connecting)
+            place(stop_, 48, 20);
+        layoutNotice(s);
+        if (!connecting)
+            place(scan_, 58, 14);
+    } else {
+        text("Connect to your PC", 30, Weight::bold, Tone::normal, juce::Justification::topLeft, 6);
+        text("Open AudioWire on your PC, then scan the code it shows.", 16, Weight::regular, Tone::muted,
+             juce::Justification::topLeft, 20);
+        layoutNotice(s);
+        place(scan_, 60, 14);
+    }
+
+    const int headingY = y_ + 8;
+    section("PCs on your network");
+    const bool lookingLong = !preview_ && nowMs() - searchStarted_ > 12000;
+    beginCard();
+    int shown = 0;
+    auto add = [&](const Device& d, bool known, bool here) {
+        auto& r = row();
+        r.set(d.name, !known ? "Tap to enter its code" : here ? "Paired. Tap to connect" : "Paired. Not seen right now",
+              Trailing::chevron, Icon::monitor);
+        r.setEnabled(s.connectingTo.empty());
+        r.onClick = [this, d, known] { choose(d, known); };
+        addRow(r);
+        ++shown;
+    };
+    auto isSaved = [&](const std::string& id) {
+        return std::any_of(saved.begin(), saved.end(), [&](const Device& d) { return d.id == id; });
+    };
+    for (const auto& d : s.devices)
+        add(d, isSaved(d.id), true);
+    for (const auto& d : saved)
+        if (std::none_of(s.devices.begin(), s.devices.end(), [&](const Device& other) { return other.id == d.id; }))
+            add(d, true, false);
+    if (s.devices.empty()) {
+        auto& r = row();
+        if (lookingLong)
+            r.set("No PC found yet", "Check that AudioWire is open on your PC, or scan its QR code.",
+                  Trailing::none, Icon::monitor);
+        else {
+            r.set("Looking for your PC", "This can take a few seconds.", Trailing::none, Icon::monitor);
+            r.setBusy(true);
+        }
+        addRow(r);
+    }
+    auto& manual = row();
+    manual.set("Enter the PC's address", {}, Trailing::chevron, Icon::keyboard);
+    manual.onClick = [this] { open(Page::address); };
+    addRow(manual);
+    endCard();
+    if ((shown || lookingLong) && s.connectingTo.empty()) {
+        show(searchAgain_);
+        searchAgain_.setBounds(x_ + width_ - 144, headingY - 10, 144, 36);
+    }
+    if (s.bonjourBlocked) {
+        text("AudioWire isn't allowed to look for devices on your network. Turn on Local Network in iPhone Settings, "
+             "or scan the QR code.",
+             14, Weight::regular, Tone::warning, juce::Justification::topLeft, 10);
+        place(allowNetwork_, 48);
+    }
+}
+void MainView::layoutPcSetup(const Snapshot& s) {
+    const auto active = code();
+    const auto saved = paired();
+    if (s.state == State::reconnecting) {
+        beginCard();
+        auto& r = row();
+        r.set("Waiting for " + juce::String(s.peer.empty() ? "your iPhone" : s.peer),
+              "It reconnects when AudioWire is open on the iPhone.", Trailing::none, Icon::phone);
+        r.setBusy(true);
+        addRow(r);
+        endCard(18);
+    }
+    text("Connect your iPhone", 28, Weight::bold, Tone::normal, centred, 6);
+    text("Open AudioWire on your iPhone and tap Scan QR code.", 15, Weight::regular, Tone::muted, centred, 18);
+    layoutNotice(s);
+    beginCard();
+    y_ += 22;
+    const int inset = 24;
+    if (active.empty()) {
+        badge_.set(ui::Badge::Look::quiet, Icon::phone);
+        inCard(badge_, 120);
+        y_ += 12;
+        text("The code has expired", 18, Weight::medium, Tone::normal, centred, 4);
+        text("Each code works for two minutes, which keeps strangers out.", 14, Weight::regular, Tone::muted,
+             centred, 18);
+        inCard(newCode_, 54, inset);
+        y_ += 22;
+    } else {
+        const int side = std::min(248, width_ - inset * 2);
+        show(qr_);
+        qr_.setBounds(x_ + (width_ - side) / 2, y_, side, side);
+        y_ += side + 18;
+        text("Or enter this code", 14, Weight::regular, Tone::muted, centred, 2);
+        text(spacedCode(active), 40, Weight::bold, Tone::accent, centred, 10);
+        show(countdown_);
+        countdown_.setBounds(x_ + width_ / 2 - 90, y_, 180, 5);
+        y_ += 12;
+        text("New code in 0:00", 13, Weight::regular, Tone::muted, centred, 18);
+        countdownText_ = texts_[textsUsed_ - 1];
+    }
+    endCard();
+    beginCard();
+    if (!saved.empty()) {
+        auto& r = row();
+        r.set(juce::String(saved.back().name) + " is paired", "It connects by itself. No code is needed.",
+              Trailing::none, Icon::check);
+        addRow(r);
+    }
+    const auto ip = preview_ ? preview_->address : lanAddress();
+    if (!ip.empty()) {
+        auto& r = row();
+        const int port = preview_ ? fixedPort : runtime_.tcpPort();
+        r.set("PC address: " + juce::String(ip) + (port == fixedPort ? "" : ":" + juce::String(port)),
+              "Only needed if the iPhone can't scan the code or find this PC.", Trailing::none, Icon::monitor);
+        addRow(r);
+    }
+    endCard();
+}
+void MainView::layoutConnected(const Snapshot& s) {
+    const auto mode = preview_ ? preview_->mode : runtime_.settings().mode;
+    badge_.set(ui::Badge::Look::live, phone_ ? Icon::wave : Icon::phone);
+    place(badge_, 120, 8);
+    text("Connected", 14, Weight::medium, Tone::accent, centred, 2);
+    text(s.peer, 26, Weight::bold, Tone::normal, centred, 4);
+    text(" ", 14, Weight::regular, Tone::muted, centred, 18);
+    routeText_ = texts_[textsUsed_ - 1];
+    layoutNotice(s);
+    place(mode_, 76, 10);
+    text(mode == Mode::speakerphone ? "PC sound plays on the iPhone, and its microphone works on the PC."
+         : mode == Mode::speaker    ? "PC sound plays on the iPhone. The iPhone microphone is off."
+                                    : "The iPhone is the PC's microphone. PC sound stays on the PC.",
+         13, Weight::regular, Tone::muted, centred, 18);
+
+    auto level = [&](const juce::String& title, ui::Meter& meter) {
+        x_ += 18;
+        width_ -= 36;
+        text(title, 13, Weight::regular, Tone::muted, juce::Justification::topLeft, 6);
+        place(meter, 12, 14);
+        x_ -= 18;
+        width_ += 36;
+    };
+    beginCard();
+    y_ += 16;
+    if (plays(mode)) {
+        x_ += 18;
+        width_ -= 36;
+        text("iPhone volume", 13, Weight::regular, Tone::muted, juce::Justification::topLeft, 2);
+        place(volume_, 40, 12);
+        x_ -= 18;
+        width_ += 36;
+        level("PC sound", phone_ ? outputMeter_ : inputMeter_);
+    }
+    if (records(mode))
+        level("iPhone microphone", phone_ ? inputMeter_ : outputMeter_);
+    y_ += 4;
+    endCard();
+    if (records(mode))
+        place(mute_, 56);
+    if (!phone_) {
+        beginCard();
+        addRow(allSound_);
+        addRow(mirror_);
+        addRow(sound_);
+        endCard();
+    }
+    place(disconnect_, 52);
+}
+void MainView::layoutCode(const Snapshot& s) {
+    const bool busy = !s.connectingTo.empty();
+    text("Enter the code", 28, Weight::bold, Tone::normal, juce::Justification::topLeft, 6);
+    text("Type the six digits shown in AudioWire on " + juce::String(chosen_.name.empty() ? "your PC" : chosen_.name) +
+             ".",
+         16, Weight::regular, Tone::muted, juce::Justification::topLeft, 20);
+    layoutNotice(s);
+    place(codeEntry_, 64, 16);
+    codeEntry_.setEnabled(!busy);
+    connect_.setButtonText(busy ? "Connecting" : "Connect");
+    connect_.setEnabled(!busy);
+    place(connect_, 56, 12);
+    scan_.setEnabled(!busy);
+    scan_.setStyle(Action::Style::secondary);
+    place(scan_, 52, 16);
+    text("No code on the PC? Click the AudioWire icon next to the Windows clock.", 14, Weight::regular, Tone::muted,
+         centred, 8);
+}
+void MainView::layoutAddress(const Snapshot& s) {
+    text("Enter the PC's address", 28, Weight::bold, Tone::normal, juce::Justification::topLeft, 6);
+    text("It's at the bottom of the AudioWire window on your PC.", 16, Weight::regular, Tone::muted,
+         juce::Justification::topLeft, 20);
+    layoutNotice(s);
+    place(address_, 54, 14);
+    connect_.setButtonText("Continue");
+    connect_.setEnabled(true);
+    place(connect_, 56, 12);
+}
+void MainView::layoutSettings(const Snapshot& s) {
+    layoutNotice(s);
+    section(phone_ ? "Name shown on your PC" : "Name shown on your iPhone");
+    place(name_, 50);
+
+    section("Sound quality");
+    beginCard();
+    for (auto& choice : quality_)
+        addRow(*choice);
+    endCard();
+
+    section(phone_ ? "Connection and sound" : "Behavior");
+    beginCard();
+    if (phone_)
+        for (auto* r : {&autoConnect_, &background_, &aec_, &mix_, &force44100_})
+            addRow(*r);
+    else
+        for (auto* r : {&autoConnect_, &autostart_, &notifications_, &mirror_, &autoRevert_})
+            addRow(*r);
+    endCard();
+
+    if (!phone_) {
+        section("PC sound to send");
+        place(capture_, 50);
+    }
+
+    section("Latency and stability");
+    beginCard();
+    y_ += 14;
+    x_ += 18;
+    width_ -= 36;
+    text("Automatic", 16, Weight::medium, Tone::normal, juce::Justification::topLeft, 2);
+    reserveText_ = texts_[textsUsed_ - 1];
+    text("Move right if the sound breaks up. Further left means less delay.", 13, Weight::regular, Tone::muted,
+         juce::Justification::topLeft, 4);
+    place(reserve_, 40, 8);
+    x_ -= 18;
+    width_ += 36;
+    endCard();
+
+    const auto saved = paired();
+    section(phone_ ? "Paired PCs" : "Paired iPhones");
+    beginCard();
+    for (const auto& d : saved) {
+        const bool confirm = forgetting_ == d.id;
+        auto& r = row();
+        r.set(d.name, confirm ? juce::String("You will need a new code to connect again.") : juce::String(d.host),
+              Trailing::text, phone_ ? Icon::monitor : Icon::phone, confirm ? "Tap to confirm" : "Forget");
+        r.setDanger(confirm);
+        r.onClick = [this, id = d.id] {
+            if (forgetting_ == id) {
+                forgetting_.clear();
+                runtime_.forget(id);
+            } else
+                forgetting_ = id;
+            dirty_ = true;
+        };
+        addRow(r);
+    }
+    if (saved.empty()) {
+        auto& r = row();
+        r.set("None yet", {}, Trailing::none);
+        addRow(r);
+    }
+    endCard();
+
+    section("Details");
+    beginCard();
+    y_ += 14;
+    x_ += 18;
+    width_ -= 36;
+    // Placeholder with the right number of lines; updateLive() fills it in.
+    text("-\n-\n-\n-", 14, Weight::regular, Tone::muted, juce::Justification::topLeft, 12);
+    statsText_ = texts_[textsUsed_ - 1];
+    x_ -= 18;
+    width_ += 36;
+    endCard();
+    place(copy_, 50, 16);
+    beginCard();
+    if (phone_)
+        addRow(permission_);
+    addRow(source_);
+    endCard(10);
+    text("AudioWire " AUDIOWIRE_VERSION, 13, Weight::regular, Tone::muted, centred, 4);
+}
+
+// ---- State -----------------------------------------------------------------------------------------------
+std::string MainView::signature(const Snapshot& s) const {
+    // Everything that changes which controls are shown. Levels and counters are updated in place instead.
+    std::string r = std::to_string(static_cast<int>(page_)) + '|' + std::to_string(static_cast<int>(s.state)) + '|' +
+                    s.connectingTo + '|' + s.peer + '|' + s.error + '|' + localError_ + '|' + code() + '|' +
+                    (s.bonjourBlocked ? '1' : '0') + (nowMs() - searchStarted_ > 12000 ? '1' : '0') +
+                    std::to_string(static_cast<int>(runtime_.settings().mode));
+    for (const auto& d : s.devices)
+        r += '|' + d.id + d.name + d.host;
+    r += '#';
+    for (const auto& d : paired())
+        r += '|' + d.id + d.name + d.host;
+    return r;
+}
+void MainView::updateLive(const Snapshot& s) {
+    const auto own = runtime_.settings();
+    const auto mode = preview_ ? preview_->mode : own.mode;
+    mode_.setSelected(static_cast<int>(mode));
+    if (!volume_.isMouseButtonDown())
+        volume_.setValue(s.volume, juce::dontSendNotification);
+    mute_.setButtonText(s.muted ? "Microphone is muted. Tap to unmute" : "Mute microphone");
+    mute_.setTitle(mute_.getButtonText());
+    mute_.setIcon(s.muted ? Icon::microphoneOff : Icon::microphone);
+    mute_.setStyle(s.muted ? Action::Style::danger : Action::Style::secondary);
+    inputMeter_.setLevel(s.input);
+    outputMeter_.setLevel(s.output);
+    badge_.advance(std::max(s.input, s.output));
+    for (int i = 0; i < rows_.used; ++i)
+        rows_.items[i]->advance();
+    if (routeText_) {
+        juce::String line;
+        if (phone_)
+            line = "Playing on " + juce::String(s.route.empty() ? "iPhone Speaker" : s.route);
+        else {
+            line = modeName(mode);
+            if (s.battery >= 0)
+                line += ", " + juce::String(static_cast<int>(s.battery)) + "% battery";
+        }
+        routeText_->set(line, 14, Weight::regular, Tone::muted, centred);
+    }
+    if (!phone_) {
+        const auto active = code();
+        qr_.setText(active.empty() ? std::string()
+                    : preview_     ? "audiowire://pair?ip=" + preview_->address + "&port=47821&code=" + active
+                                   : runtime_.pairingUrl());
+        countdown_.setValue(static_cast<float>(s.pairSeconds) / 120.0f);
+        if (countdownText_)
+            countdownText_->set("Changes in " + juce::String(s.pairSeconds / 60) + ":" +
+                                    juce::String(s.pairSeconds % 60).paddedLeft('0', 2),
+                                13, Weight::regular, Tone::muted, centred);
+    }
+    if (reserveText_) {
+        const int ms = static_cast<int>(reserve_.getValue());
+        reserveText_->set(ms == 0 ? juce::String("Automatic") : juce::String(ms) + " ms reserve", 16,
+                          Weight::medium, Tone::normal, juce::Justification::topLeft);
+    }
+    if (statsText_) {
+        const bool live = s.state == State::connected;
+        statsText_->set("Connection round trip: " +
+                            (live && s.latencyMs > 0 ? juce::String(static_cast<int>(s.latencyMs)) + " ms"
+                                                     : juce::String("not connected")) +
+                            "\nAudio reserve: " + juce::String(s.bufferMs) + " ms\nAudio received: " +
+                            juce::String(static_cast<juce::int64>(s.packets)) + " packets, " +
+                            juce::String(static_cast<juce::int64>(s.lost)) + " lost\n" +
+                            (phone_ ? "PCs found: " + juce::String(static_cast<int>(s.devices.size()))
+                                    : juce::String(s.micAvailable ? "PC microphone: ready"
+                                                                  : "PC microphone: driver needed, speaker mode works")),
+                        14, Weight::regular, Tone::muted, juce::Justification::topLeft);
+    }
+}
+void MainView::updateInsets() {
+    auto* peer = phone_ ? getPeer() : nullptr;
+    if (!peer)
+        return;
+    const auto i = screenInsets(peer->getNativeHandle());
+    if (i.top == insets_.top && i.bottom == insets_.bottom && i.left == insets_.left && i.right == insets_.right)
+        return;
+    insets_ = i;
     resized();
     repaint();
 }
-void MainView::resized() {
-    const int margin = 24, w = getWidth() - margin * 2;
-    home_.setBounds(margin, 88, w / 3 - 6, 44);
-    settingsButton_.setBounds(margin + w / 3, 88, w / 3 - 6, 44);
-    diagnosticsButton_.setBounds(margin + w * 2 / 3, 88, w / 3, 44);
-    subtitle_.setBounds(margin, 145, w, 34);
-    const int bottom = getHeight() - 68;
-    error_.setBounds(margin, bottom - 58, w, 54);
-    if (page_ == 0) {
-        action_.setBounds((getWidth() - 180) / 2, 201, 180, 120);
-        if (phone_) {
-            devices_.setBounds(margin, 340, w, 44);
-            address_.setBounds(margin, 395, w, 44);
-            code_.setBounds(margin, 450, w - 116, 44);
-            connect_.setBounds(getWidth() - margin - 106, 450, 106, 44);
-        }
-        pairHint_.setBounds(margin, phone_ ? 500 : 458, w, 42);
-        mode_.setBounds(margin, 548, w, 44);
-        mute_.setBounds(margin, 604, w / 2, 44);
-        volume_.setBounds(margin + w / 2, 604, w / 2, 44);
-        allSound_.setBounds(margin, 657, w, 44);
-        sound_.setBounds(margin, bottom, w, 44);
-    } else if (page_ == 1) {
-        viewport_.setBounds(margin, 196, w, getHeight() - 286);
-        settingsContent_.setSize(w - 14, phone_ ? 650 : 710);
-        const int sw = w - 14;
-        int y = 30;
-        name_.setBounds(0, y, sw, 44);
-        y += 86;
-        quality_.setBounds(0, y, sw, 44);
-        y += 90;
-        reserve_.setBounds(0, y, sw, 44);
-        y += 60;
-        for (auto* b : {&autoConnect_, &aec_, &mix_, &background_, &force44100_, &autostart_, &notifications_,
-                        &mirror_, &autoRevert_}) {
-            bool visible =
-                phone_ ? (b != &autostart_ && b != &mirror_ && b != &autoRevert_ && b != &notifications_)
-                       : (b != &aec_ && b != &mix_ && b != &background_ && b != &force44100_);
-            b->setVisible(visible);
-            if (visible) {
-                b->setBounds(0, y, sw, 44);
-                y += 46;
-            }
-        }
-        permission_.setVisible(phone_);
-        if (phone_) {
-            permission_.setBounds(0, y, sw, 44);
-            y += 54;
-        }
-        capture_.setVisible(!phone_);
-        if (!phone_) {
-            capture_.setBounds(0, y, sw, 44);
-            y += 60;
-        }
-        paired_.setBounds(0, y, sw, 44);
-        y += 54;
-        forget_.setBounds(0, y, sw, 44);
-        settingsContent_.setSize(sw, y + 62);
-        source_.setBounds(margin, bottom, w, 44);
-    } else {
-        copy_.setBounds(margin, bottom - 56, w, 44);
-        source_.setBounds(margin, bottom, w, 44);
-    }
+void MainView::parentHierarchyChanged() {
+    updateInsets();
 }
-void MainView::lookAndFeelChanged() {
-    for (auto* editor : {&name_, &address_, &code_})
-        editor->applyColourToAllText(text, true);
-    name_.setTextToShowWhenEmpty("Device display name", muted);
-    address_.setTextToShowWhenEmpty("PC address, host:port or pairing link", muted);
-    code_.setTextToShowWhenEmpty("6-digit code from your PC", muted);
-    const bool connected = runtime_.snapshot().state == State::connected;
-    action_.setColour(juce::TextButton::textColourOffId, connected ? juce::Colours::white : text);
-    action_.setColour(juce::TextButton::buttonColourId, connected ? juce::Colour(0xff235a4a) : panel);
+void MainView::timerCallback() {
+    updateInsets();
+    const bool dark = juce::Desktop::getInstance().isDarkModeActive();
+    if (dark != dark_) {
+        dark_ = dark;
+        applyTheme(dark);
+    }
+    auto s = runtime_.snapshot();
+    if (attempting_ && s.connectingTo.empty()) {
+        attempting_ = false;
+        if (s.state == State::connected) {
+            codeEntry_.clear();
+            address_.clear();
+            open(Page::home);
+        } else if (!s.error.empty()) {
+            codeEntry_.clear();
+            // A paired PC that no longer knows this phone needs a code, so go straight to it.
+            const bool needsCode =
+                !attemptHadCode_ && juce::String(s.error).containsIgnoreCase("code") && page_ != Page::code;
+            if (needsCode)
+                open(Page::code);
+            if (page_ == Page::code)
+                codeEntry_.focus();
+        }
+    }
+    if (s.state == State::connected && !connectedBefore_ && (page_ == Page::code || page_ == Page::address))
+        open(Page::home);
+    if (!phone_) {
+        const bool connected = s.state == State::connected;
+        // While someone is looking at the window, replace an expired code a few times so the QR code stays
+        // usable. Wrong guesses stop this: a new code then needs a click.
+        if (!connected && isShowing() && page_ == Page::home && s.triesLeft == 5 && renewals_ < 4 &&
+            runtime_.pairingCode().empty()) {
+            ++renewals_;
+            runtime_.pairNew();
+        }
+        if (connectedBefore_ && !connected && runtime_.settings().autoRevert && audio_) {
+            audio_->useAsDefault(false);
+            allSound_.setToggleState(false, juce::dontSendNotification);
+            auto settings = runtime_.settings();
+            settings.allSound = false;
+            runtime_.updateSettings(settings);
+        }
+        if (connectedBefore_ && !connected)
+            renewals_ = 0;
+        s = runtime_.snapshot();
+    }
+    connectedBefore_ = s.state == State::connected;
+    if (dirty_ || signature(s) != signature_)
+        refresh();
+    else
+        updateLive(s);
 }
 void MainView::showPairing() {
-    page(0);
+    renewals_ = 0;
+    if (page_ != Page::settings)
+        open(Page::home);
 }
-void MainView::connect() {
-    Device selected;
-    int i = devices_.getSelectedId() - 1;
-    if (i >= 0 && i < static_cast<int>(devicesCache_.size()))
-        selected = devicesCache_[static_cast<size_t>(i)];
-    auto manual = address_.getText().trim();
-    if (manual.startsWithIgnoreCase("audiowire://")) {
-        handlePairLink(manual);
+
+// ---- Actions ---------------------------------------------------------------------------------------------
+void MainView::scan() {
+    auto* peer = getPeer();
+    if (!peer)
+        return;
+    const auto safe = juce::Component::SafePointer<MainView>(this);
+    scanPairingCode(peer->getNativeHandle(), [safe](std::string link) {
+        if (safe)
+            safe->handlePairLink(link);
+    });
+}
+void MainView::choose(const Device& d, bool known) {
+    chosen_ = d;
+    runtime_.reportError("");
+    if (!known) {
+        codeEntry_.clear();
+        open(Page::code);
+        refresh();
+        codeEntry_.focus();
         return;
     }
-    if (manual.isNotEmpty()) {
-        int colon = manual.lastIndexOfChar(':');
-        if (colon < 1) {
-            error_.setText("Enter the address and port shown on your PC, for example 192.168.1.20:51234.",
-                           juce::dontSendNotification);
-            return;
-        }
-        const int p = manual.substring(colon + 1).getIntValue();
-        if (p < 1 || p > 65535) {
-            error_.setText("Enter a port between 1 and 65535.", juce::dontSendNotification);
-            return;
-        }
-        selected = {"", "PC", manual.substring(0, colon).toStdString(), static_cast<uint16_t>(p)};
-    }
-    if (selected.host.empty()) {
-        error_.setText("Select a PC or enter its address from the Windows app.", juce::dontSendNotification);
+    attempting_ = true;
+    attemptHadCode_ = false;
+    runtime_.connect(d, "");
+}
+void MainView::submitCode() {
+    if (attempting_)
+        return;
+    const auto code = codeEntry_.code();
+    if (code.length() != 6) {
+        localError_ = "Enter all six digits of the code.";
+        dirty_ = true;
         return;
     }
-    runtime_.connect(selected, code_.getText().toStdString());
-    code_.clear();
+    localError_.clear();
+    attempting_ = attemptHadCode_ = true;
+    runtime_.connect(chosen_, code.toStdString());
+}
+void MainView::submitAddress() {
+    const auto entered = address_.getText().trim();
+    if (entered.startsWithIgnoreCase("audiowire://")) {
+        handlePairLink(entered);
+        return;
+    }
+    // The port is optional because AudioWire normally uses the same one.
+    const int colon = entered.lastIndexOfChar(':');
+    const auto host = colon < 0 ? entered : entered.substring(0, colon);
+    const auto portText = colon < 0 ? juce::String(fixedPort) : entered.substring(colon + 1);
+    const int port = portText.getIntValue();
+    if (host.isEmpty() || host.containsAnyOf(" /") || !portText.containsOnly("0123456789") || port < 1 ||
+        port > 65535) {
+        localError_ = "Enter the address exactly as your PC shows it, for example 192.168.1.20.";
+        dirty_ = true;
+        return;
+    }
+    chosen_ = {"", "", host.toStdString(), static_cast<uint16_t>(port)};
+    runtime_.reportError("");
+    codeEntry_.clear();
+    open(Page::code);
+    refresh();
+    codeEntry_.focus();
 }
 void MainView::handlePairLink(const juce::String& link) {
     if (!phone_) {
@@ -377,36 +900,64 @@ void MainView::handlePairLink(const juce::String& link) {
         showPairing();
         return;
     }
-    juce::URL u(link);
-    if (u.getScheme() != "audiowire")
+    const juce::URL u(link);
+    if (!u.getScheme().equalsIgnoreCase("audiowire"))
         return;
-    auto names = u.getParameterNames(), values = u.getParameterValues();
+    const auto names = u.getParameterNames(), values = u.getParameterValues();
     auto value = [&](const char* key) {
-        int i = names.indexOf(key);
+        const int i = names.indexOf(key);
         return i >= 0 ? values[i] : juce::String();
     };
-    auto ip = value("ip"), code = value("code");
-    int p = value("port").getIntValue();
-    if (ip.isEmpty() || p < 1 || p > 65535 || code.length() != 6) {
-        error_.setText("This pairing link is incomplete. Generate a new one on your PC.",
-                       juce::dontSendNotification);
+    const auto ip = value("ip"), code = value("code");
+    const int port = value("port").getIntValue();
+    open(Page::home);
+    if (ip.isEmpty() || port < 1 || port > 65535 || code.length() != 6 || !code.containsOnly("0123456789")) {
+        localError_ = "That code is incomplete. Show a new one on your PC and scan it again.";
         return;
     }
-    address_.setText(ip + ":" + juce::String(p));
-    code_.setText(code);
-    page(0);
-    connect();
+    chosen_ = {"", "", ip.toStdString(), static_cast<uint16_t>(port)};
+    for (const auto& d : runtime_.snapshot().devices)
+        if (d.host == chosen_.host && d.port == chosen_.port)
+            chosen_.name = d.name;
+    attempting_ = attemptHadCode_ = true;
+    runtime_.connect(chosen_, code.toStdString());
+}
+void MainView::loadSettings() {
+    const auto s = runtime_.settings();
+    loading_ = true;
+    name_.setText(s.name, false);
+    for (size_t i = 0; i < quality_.size(); ++i)
+        quality_[i]->setToggleState(qualities[i].value == s.quality, juce::dontSendNotification);
+    auto set = [](Row& r, bool on) { r.setToggleState(on, juce::dontSendNotification); };
+    set(autoConnect_, s.autoConnect);
+    set(background_, s.audio.background);
+    set(aec_, s.audio.aec);
+    set(mix_, s.audio.mix);
+    set(force44100_, s.audio.force44100);
+    set(autostart_, s.autostart);
+    set(notifications_, s.notifications);
+    set(mirror_, s.audio.mirror);
+    set(autoRevert_, s.autoRevert);
+    set(allSound_, s.allSound);
+    reserve_.setValue(s.bufferMs, juce::dontSendNotification);
+    int selected = 1;
+    for (int i = 0; i < capture_.getNumItems(); ++i)
+        if (!s.audio.captureDevice.empty() && capture_.getItemText(i).toStdString() == s.audio.captureDevice)
+            selected = capture_.getItemId(i);
+    capture_.setSelectedId(selected, juce::dontSendNotification);
+    loading_ = false;
 }
 void MainView::saveSettings() {
     if (loading_)
         return;
     auto s = runtime_.settings();
-    s.name = displayName(name_.getText().trim().toStdString());
-    if (s.name.empty())
-        return;
-    s.mode = static_cast<Mode>(std::max(0, mode_.getSelectedId() - 1));
-    s.audio.mode = s.mode;
-    s.quality = static_cast<Quality>(std::max(0, quality_.getSelectedId() - 1));
+    const auto oldName = s.name;
+    const auto name = displayName(name_.getText().trim().toStdString());
+    if (!name.empty())
+        s.name = name;
+    for (size_t i = 0; i < quality_.size(); ++i)
+        if (quality_[i]->getToggleState())
+            s.quality = qualities[i].value;
     s.bufferMs = static_cast<int>(reserve_.getValue());
     s.audio.mix = mix_.getToggleState();
     s.audio.aec = aec_.getToggleState();
@@ -420,214 +971,17 @@ void MainView::saveSettings() {
     s.audio.captureDevice = capture_.getSelectedId() > 1 ? capture_.getText().toStdString() : "";
     try {
         runtime_.updateSettings(s);
-        runtime_.setControl({ControlKind::rename, 0, s.name});
+        if (s.name != oldName)
+            runtime_.setControl({ControlKind::rename, 0, s.name});
         if (!phone_)
             setAutostart(s.autostart);
     } catch (const std::exception& e) {
-        error_.setText(e.what(), juce::dontSendNotification);
+        localError_ = e.what();
+        dirty_ = true;
     }
 }
-void MainView::timerCallback() {
-    auto s = runtime_.snapshot();
-    subtitle_.setText(juce::String(stateName(s.state)) +
-                          (s.peer.empty() ? juce::String() : " | " + juce::String(s.peer)),
-                      juce::dontSendNotification);
-    if (!s.error.empty() || s.state == State::connected)
-        error_.setText(s.error, juce::dontSendNotification);
-    mute_.setToggleState(s.muted, juce::dontSendNotification);
-    volume_.setValue(s.volume, juce::dontSendNotification);
-    allSound_.setEnabled(s.state == State::connected);
-    bool dark = juce::Desktop::getInstance().isDarkModeActive();
-    if (dark != dark_) {
-        dark_ = dark;
-        look_.setTheme(dark);
-        sendLookAndFeelChange();
-    }
-    action_.setButtonText(s.state == State::connected      ? "Disconnect"
-                          : s.state == State::reconnecting ? "Cancel reconnect"
-                          : phone_                         ? "Connect"
-                                                           : "Pair a new phone");
-    action_.setTitle(juce::String(stateName(s.state)));
-    action_.setColour(juce::TextButton::textColourOffId,
-                      s.state == State::connected ? juce::Colours::white : text);
-    action_.setColour(juce::TextButton::buttonColourId,
-                      s.state == State::connected ? juce::Colour(0xff235a4a) : panel);
-    if (phone_) {
-        const bool changed =
-            devicesCache_.size() != s.devices.size() ||
-            !std::equal(devicesCache_.begin(), devicesCache_.end(), s.devices.begin(),
-                        [](const Device& a, const Device& b) {
-                            return a.id == b.id && a.name == b.name && a.host == b.host && a.port == b.port;
-                        });
-        if (changed) {
-            std::string selectedId;
-            const int oldIdx = devices_.getSelectedId() - 1;
-            if (oldIdx >= 0 && oldIdx < static_cast<int>(devicesCache_.size()))
-                selectedId = devicesCache_[static_cast<size_t>(oldIdx)].id;
-            devicesCache_ = s.devices;
-            devices_.clear(juce::dontSendNotification);
-            int i = 1, restoreId = 0;
-            for (const auto& d : s.devices) {
-                if (!selectedId.empty() && d.id == selectedId)
-                    restoreId = i;
-                devices_.addItem(d.name, i++);
-            }
-            if (restoreId > 0)
-                devices_.setSelectedId(restoreId, juce::dontSendNotification);
-            else if (i == 2)
-                devices_.setSelectedId(1, juce::dontSendNotification);
-        }
-    }
-    if (phone_) {
-        pairHint_.setText(s.devices.empty()
-                              ? "Both devices need the same Wi-Fi. Enter the address shown on your PC if "
-                                "discovery is blocked."
-                              : "Enter the code from your PC. A saved PC reconnects without a code.",
-                          juce::dontSendNotification);
-    } else {
-        pairHint_.setText(s.state == State::connected
-                              ? s.driver
-                              : "Open AudioWire on your iPhone, select this PC, then enter the code above.",
-                          juce::dontSendNotification);
-        auto url = runtime_.pairingUrl();
-        if (url != lastQr_) {
-            lastQr_ = url;
-            qr_.reset();
-            if (!url.empty())
-                try {
-                    qr_ = std::make_unique<qrcodegen::QrCode>(
-                        qrcodegen::QrCode::encodeText(url.c_str(), qrcodegen::QrCode::Ecc::MEDIUM));
-                } catch (...) {
-                }
-        }
-        if (connectedBefore_ && s.state != State::connected && runtime_.settings().autoRevert && audio_) {
-            audio_->useAsDefault(false);
-            allSoundApplied_ = false;
-            allSound_.setToggleState(false, juce::dontSendNotification);
-            auto settings = runtime_.settings();
-            settings.allSound = false;
-            runtime_.updateSettings(settings);
-        }
-    }
-    connectedBefore_ = s.state == State::connected;
-    auto own = runtime_.settings();
-    loading_ = true;
-    mode_.setSelectedId(static_cast<int>(own.mode) + 1, juce::dontSendNotification);
-    quality_.setSelectedId(static_cast<int>(own.quality) + 1, juce::dontSendNotification);
-    loading_ = false;
-    repaint();
-}
-void MainView::paintMeter(juce::Graphics& g, juce::Rectangle<float> r, float level,
-                          const juce::String& title) {
-    label(g, title, r.toNearestInt().withHeight(20), 12, muted);
-    r.removeFromTop(25);
-    g.setColour(line);
-    g.fillRoundedRectangle(r, 3);
-    g.setColour(accent);
-    g.fillRoundedRectangle(r.withWidth(r.getWidth() * juce::jlimit(0.0f, 1.0f, std::sqrt(level))), 3);
-}
-void MainView::paint(juce::Graphics& g) {
-    g.fillAll(bg);
-    const int w = getWidth() - 48;
-    auto s = runtime_.snapshot();
-    label(g, "AudioWire", {24, 20, w, 36}, 28, text, true);
-    label(g, phone_ ? "Your PC, on your iPhone." : "Your iPhone. Your sound. One connection.",
-          {24, 56, w, 24}, 14, muted);
-    g.setColour(s.state == State::connected      ? accent
-                : s.state == State::reconnecting ? juce::Colours::orange
-                                                 : muted);
-    g.fillEllipse(static_cast<float>(getWidth() - 40), 32, 10, 10);
-    if (page_ == 0) {
-        if (!phone_ && s.state != State::connected) {
-            auto code = runtime_.pairingCode();
-            juce::String spaced;
-            for (char c : code) {
-                spaced += juce::String::charToString(c);
-                spaced += " ";
-            }
-            label(g, code.empty() ? "Click Pair a new phone for a code" : spaced, {24, 334, w - 160, 54},
-                  code.empty() ? 16 : 30, accent, true);
-            label(g, code.empty() ? "" : juce::String(s.pairSeconds) + " seconds remaining",
-                  {24, 389, w - 160, 26}, 13, muted);
-            const auto ip = lanAddress();
-            label(g,
-                  runtime_.tcpPort() && !ip.empty()
-                      ? "PC address: " + juce::String(ip) + ":" + juce::String(runtime_.tcpPort())
-                      : "PC address available after launch",
-                  {24, 417, w - 150, 28}, 13, muted);
-            if (qr_) {
-                int size = qr_->getSize(), scale = std::max(1, 128 / (size + 8));
-                int x = getWidth() - 24 - (size + 8) * scale, y = 330;
-                g.setColour(juce::Colours::white);
-                g.fillRect(x, y, (size + 8) * scale, (size + 8) * scale);
-                g.setColour(juce::Colours::black);
-                for (int row = 0; row < size; ++row)
-                    for (int col = 0; col < size; ++col)
-                        if (qr_->getModule(col, row))
-                            g.fillRect(x + (col + 4) * scale, y + (row + 4) * scale, scale, scale);
-            }
-        }
-        if (!phone_ && s.state == State::connected) {
-            const auto ownMode = runtime_.settings().mode;
-            const char* modeLabel = ownMode == Mode::speakerphone ? "Speakerphone"
-                                    : ownMode == Mode::speaker    ? "Speaker only"
-                                                                  : "Mic only";
-            label(g, juce::String(s.peer), {24, 354, w, 42}, 26, text, true);
-            label(g,
-                  s.battery >= 0
-                      ? juce::String(static_cast<int>(s.battery)) + "% battery | " + juce::String(modeLabel)
-                      : juce::String("Your iPhone is connected | ") + juce::String(modeLabel),
-                  {24, 402, w, 30}, 16, muted);
-        }
-        if (phone_)
-            label(g,
-                  juce::String(s.route.empty() ? "Playing through: iPhone Speaker"
-                                               : "Playing through: " + s.route),
-                  {24, 660, w, 30}, 13, muted);
-        paintMeter(g, {24.0f, 707.0f, static_cast<float>(w / 2 - 12), 32}, s.input, "Sending sound");
-        paintMeter(g, {static_cast<float>(getWidth() / 2 + 12), 707.0f, static_cast<float>(w / 2 - 12), 32},
-                   s.output, "Receiving sound");
-    } else if (page_ == 1) {
-        // Section labels move with the settings viewport.
-        const int y = viewport_.getY() - viewport_.getViewPositionY();
-        if (y + 30 >= viewport_.getY())
-            label(g, "DISPLAY NAME", {24, y, w, 24}, 12, muted, true);
-        if (y + 110 >= viewport_.getY() && y + 110 < viewport_.getBottom())
-            label(g, "AUDIO QUALITY", {24, y + 86, w, 24}, 12, muted, true);
-        if (y + 200 >= viewport_.getY() && y + 200 < viewport_.getBottom())
-            label(g, "LATENCY VS STABILITY | 0 = AUTO", {24, y + 176, w, 24}, 12, muted, true);
-    } else {
-        int y = 210;
-        auto row = [&](juce::String title, juce::String value) {
-            g.setColour(panel);
-            g.fillRoundedRectangle(24.0f, static_cast<float>(y), static_cast<float>(w), 66, 12);
-            label(g, title, {40, y + 8, w - 32, 22}, 13, muted);
-            label(g, value, {40, y + 30, w - 32, 27}, 19, text, true);
-            y += 78;
-        };
-        row("CONTROL ROUND-TRIP", s.latencyMs > 0 ? juce::String(static_cast<int>(s.latencyMs)) + " ms"
-                                                  : "Connect a device to measure");
-        row("AUDIO RESERVE",
-            juce::String(s.bufferMs) +
-                (runtime_.settings().bufferMs ? " ms | manual setting" : " ms | automatic adaptation"));
-        row("AUDIO DELIVERY", juce::String(static_cast<juce::int64>(s.packets)) + " packets | " +
-                                  juce::String(static_cast<juce::int64>(s.lost)) + " lost blocks");
-        row("PC MICROPHONE", s.micAvailable ? "Ready"
-                             : phone_       ? "Reported by your PC after connecting"
-                                            : "Driver required - speaker mode available");
-        label(g,
-              "Round-trip measures the connection. Acoustic latency and echo cancellation require testing "
-              "with your iPhone.",
-              {24, y + 8, w, 54}, 13, muted);
-        label(g,
-              "AudioWire " AUDIOWIRE_VERSION
-              " | GPLv3 + App Store permission\nBased on SonoBus by Jesse Chappell (Sonosaurus LLC)",
-              {24, y + 76, w, 48}, 12, muted);
-    }
-}
-} // namespace aw
 
-namespace aw {
+// ---- Screenshots -----------------------------------------------------------------------------------------
 int renderUi(const juce::File& directory) {
     if (directory.createDirectory().failed())
         return 1;
@@ -635,32 +989,98 @@ int renderUi(const juce::File& directory) {
     settings.id = randomId();
     settings.name = "AudioWire preview";
     settings.autoConnect = false;
-    Runtime pc(Role::pc, settings, false);
-    MainView windows(pc, nullptr, false);
-    windows.setSize(540, 900);
-    Runtime phone(Role::phone, settings, false);
-    MainView mobile(phone, nullptr, true);
-    mobile.setSize(375, 900);
-    auto save = [&](MainView& view, const juce::String& filename) {
-        auto image = view.createComponentSnapshot(view.getLocalBounds());
-        juce::FileOutputStream out(directory.getChildFile(filename));
+    using Page = MainView::Page;
+    struct Shot {
+        const char* name;
+        Page page;
+        MainView::Preview state;
+    };
+    const Device pc{"00112233445566aa", "Living room PC", "192.168.1.20", fixedPort},
+        phone{"00112233445566bb", "My iPhone", "192.168.1.31", 0};
+    auto state = [](auto change) {
+        MainView::Preview p;
+        change(p);
+        return p;
+    };
+    auto connected = [&](const Device& peer) {
+        return state([&](auto& p) {
+            p.snapshot.state = State::connected;
+            p.snapshot.peer = peer.name;
+            p.snapshot.battery = 82;
+            p.snapshot.input = 0.12f;
+            p.snapshot.output = 0.35f;
+            p.snapshot.latencyMs = 6;
+            p.snapshot.packets = 48210;
+            p.snapshot.micAvailable = true;
+            p.paired = {peer};
+        });
+    };
+    auto muted = connected(pc);
+    muted.snapshot.muted = true;
+    muted.snapshot.input = 0;
+    auto speakerOnly = connected(pc);
+    speakerOnly.mode = Mode::speaker;
+    speakerOnly.snapshot.error =
+        "Your PC needs the AudioWire audio driver for microphone mode. Speaker mode still works.";
+    const std::vector<Shot> phoneShots{
+        {"searching", Page::home, state([](auto& p) { p.snapshot.state = State::discovering; })},
+        {"found", Page::home, state([&](auto& p) { p.snapshot.devices = {pc}; })},
+        {"blocked", Page::home, state([&](auto& p) {
+             p.snapshot.bonjourBlocked = true;
+             p.snapshot.error = "Couldn't reach your PC. Check that AudioWire is open on it and that your iPhone "
+                                "is on your home Wi-Fi.";
+             p.paired = {pc};
+         })},
+        {"connecting", Page::home, state([&](auto& p) {
+             p.snapshot.connectingTo = pc.name;
+             p.snapshot.devices = {pc};
+         })},
+        {"reconnecting", Page::home, state([&](auto& p) {
+             p.snapshot.state = State::reconnecting;
+             p.snapshot.peer = pc.name;
+             p.paired = {pc};
+         })},
+        {"code", Page::code, state([&](auto& p) { p.snapshot.devices = {pc}; })},
+        {"address", Page::address, state([](auto&) {})},
+        {"connected", Page::home, connected(pc)},
+        {"muted", Page::home, muted},
+        {"speaker-only", Page::home, speakerOnly},
+        {"settings", Page::settings, connected(pc)},
+    };
+    const std::vector<Shot> pcShots{
+        {"pair", Page::home, state([](auto& p) {
+             p.code = "482917";
+             p.address = "192.168.1.20";
+             p.snapshot.pairSeconds = 84;
+         })},
+        {"expired", Page::home, state([&](auto& p) {
+             p.address = "192.168.1.20";
+             p.paired = {phone};
+         })},
+        {"connected", Page::home, connected(phone)},
+        {"settings", Page::settings, connected(phone)},
+    };
+    auto save = [&](MainView& view, const juce::String& name) {
+        const auto image = view.createComponentSnapshot(view.getLocalBounds(), true, 2.0f);
+        juce::FileOutputStream out(directory.getChildFile(name + ".png"));
+        if (!out.openedOk())
+            return false;
         out.setPosition(0);
         out.truncate();
-        return out.openedOk() && juce::PNGImageFormat().writeImageToStream(image, out);
+        return juce::PNGImageFormat().writeImageToStream(image, out);
     };
-    for (bool dark : {false, true}) {
-        windows.previewTheme(dark);
-        mobile.previewTheme(dark);
-        for (int page = 0; page < 3; ++page) {
-            windows.showPage(page);
-            if (!save(windows,
-                      juce::String(dark ? "windows-dark-" : "windows-") + juce::String(page) + ".png"))
-                return 1;
-        }
-        if (!save(mobile, dark ? "phone-dark-home.png" : "phone-home.png"))
-            return 1;
+    for (const bool isPhone : {true, false}) {
+        Runtime runtime(isPhone ? Role::phone : Role::pc, settings, false);
+        MainView view(runtime, nullptr, isPhone);
+        for (const auto& shot : isPhone ? phoneShots : pcShots)
+            for (const bool dark : {false, true}) {
+                const bool tall = shot.page == Page::settings;
+                view.setSize(isPhone ? 390 : 480, tall ? 1500 : isPhone ? 797 : 780);
+                view.preview(shot.state, shot.page, dark);
+                if (!save(view, juce::String(isPhone ? "phone-" : "windows-") + shot.name + (dark ? "-dark" : "")))
+                    return 1;
+            }
     }
     return 0;
 }
-
 } // namespace aw

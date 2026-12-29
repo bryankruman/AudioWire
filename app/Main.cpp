@@ -5,46 +5,20 @@
 #endif
 namespace aw {
 class App final : public juce::JUCEApplication, private juce::Timer {
-    class PhoneScreen final : public juce::Component {
-        juce::Viewport viewport_;
-        MainView* content_;
-
-      public:
-        explicit PhoneScreen(MainView* view) : content_(view) {
-            addAndMakeVisible(viewport_);
-            viewport_.setViewedComponent(view, true);
-            viewport_.setScrollBarsShown(true, false);
-        }
-        void resized() override {
-            auto bounds = getLocalBounds();
-#if JUCE_IOS
-            if (auto* display = juce::Desktop::getInstance().getDisplays().getPrimaryDisplay()) {
-                bounds.removeFromTop(display->safeAreaInsets.getTop());
-                bounds.removeFromBottom(display->safeAreaInsets.getBottom());
-            }
-#endif
-            viewport_.setBounds(bounds);
-            content_->setSize(std::max(300, bounds.getWidth() - 10), std::max(900, bounds.getHeight()));
-        }
-        MainView* view() const {
-            return content_;
-        }
-    };
     class Window final : public juce::DocumentWindow {
       public:
-        explicit Window(MainView* view) : DocumentWindow("AudioWire", juce::Colour(0xff10151c), allButtons) {
+        explicit Window(MainView* view) : DocumentWindow("AudioWire", ui::theme().background, allButtons) {
             setUsingNativeTitleBar(true);
-#if JUCE_IOS
-            setContentOwned(new PhoneScreen(view), true);
-#else
             setContentOwned(view, true);
-#endif
 #if JUCE_IOS
             setFullScreen(true);
 #else
             setResizable(true, false);
-            setResizeLimits(500, 900, 760, 1200);
-            centreWithSize(540, 900);
+            setResizeLimits(400, 520, 900, 1600);
+            int height = 800;
+            if (auto* display = juce::Desktop::getInstance().getDisplays().getPrimaryDisplay())
+                height = std::min(height, display->userArea.getHeight() - 60);
+            centreWithSize(480, height);
 #endif
         }
         void closeButtonPressed() override {
@@ -211,23 +185,26 @@ class App final : public juce::JUCEApplication, private juce::Timer {
         show();
         auto args = juce::StringArray::fromTokens(command, true);
         if (args.size() && args[0].unquoted().startsWithIgnoreCase("audiowire://") && window_) {
-#if JUCE_IOS
-            static_cast<PhoneScreen*>(window_->getContentComponent())
-                ->view()
-                ->handlePairLink(args[0].unquoted());
-#else
-            static_cast<MainView*>(window_->getContentComponent())->handlePairLink(args[0].unquoted());
-#endif
+            view()->handlePairLink(args[0].unquoted());
         }
     }
     void show() {
         if (window_) {
             window_->setVisible(true);
             window_->toFront(true);
+            view()->showPairing();
         }
+    }
+    // iOS can drop sockets and change networks while the app is suspended, so look for the PC again.
+    void resumed() override {
+        if (runtime_ && runtime_->snapshot().state != State::connected)
+            runtime_->searchAgain();
     }
 
   private:
+    MainView* view() const {
+        return static_cast<MainView*>(window_->getContentComponent());
+    }
     void timerCallback() override {
         if (!runtime_ || !audio_)
             return;

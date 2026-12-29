@@ -1,70 +1,132 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include "Runtime.h"
-#include <juce_gui_extra/juce_gui_extra.h>
-#include <qrcodegen.hpp>
+#include "Ui.h"
 namespace aw {
-class AwLookAndFeel : public juce::LookAndFeel_V4 {
-  public:
-    AwLookAndFeel();
-    void setTheme(bool dark);
-    void drawButtonBackground(juce::Graphics&, juce::Button&, const juce::Colour&, bool, bool) override;
-};
 class MainView : public juce::Component, private juce::Timer {
   public:
+    enum class Page { home, code, address, settings };
+    // Fixed state for screenshots, so every screen can be reviewed without a second device.
+    struct Preview {
+        Snapshot snapshot;
+        std::string code, address;
+        std::vector<Device> paired;
+        Mode mode = Mode::speakerphone;
+    };
     MainView(Runtime&, AudioPlatform*, bool phone);
     ~MainView() override;
     void paint(juce::Graphics&) override;
     void resized() override;
-    void lookAndFeelChanged() override;
+    void parentHierarchyChanged() override;
     void handlePairLink(const juce::String&);
-    void previewTheme(bool dark) {
-        dark_ = dark;
-        look_.setTheme(dark);
-        sendLookAndFeelChange();
-    }
+    // Brings the PC's pairing code back on screen, renewing it when it has expired.
     void showPairing();
-    void showPage(int p) {
-        page(p);
-    }
+    void preview(Preview, Page, bool dark);
 
   private:
+    using Tone = ui::Text::Tone;
+    struct Rows {
+        juce::OwnedArray<ui::Row> items;
+        int used = 0;
+    };
     void timerCallback() override;
-    void page(int);
-    void connect();
+    void open(Page);
+    void refresh();
+    void applyTheme(bool dark);
+    void updateInsets();
+    Snapshot current() const;
+    std::vector<Device> paired() const;
+    std::string code() const;
+    std::string signature(const Snapshot&) const;
+    void updateLive(const Snapshot&);
+
+    void layout();
+    void show(juce::Component&);
+    void layoutHome(const Snapshot&);
+    void layoutPhoneSetup(const Snapshot&);
+    void layoutPcSetup(const Snapshot&);
+    void layoutConnected(const Snapshot&);
+    void layoutCode(const Snapshot&);
+    void layoutAddress(const Snapshot&);
+    void layoutSettings(const Snapshot&);
+    void layoutNotice(const Snapshot&);
+    void text(const juce::String&, float size, ui::Weight, Tone, juce::Justification = juce::Justification::topLeft,
+              int gapAfter = 8);
+    void section(const juce::String& title);
+    void place(juce::Component&, int height, int gapAfter = 12);
+    void beginCard();
+    void endCard(int gapAfter = 16);
+    void inCard(juce::Component&, int height, int sideInset = 0);
+    ui::Row& row();
+    void addRow(ui::Row&);
+
+    void choose(const Device&, bool known);
+    void submitCode();
+    void submitAddress();
+    void scan();
     void saveSettings();
-    void refreshPaired();
-    void paintMeter(juce::Graphics&, juce::Rectangle<float>, float, const juce::String&);
+    void loadSettings();
+
     Runtime& runtime_;
     AudioPlatform* audio_;
-    bool phone_;
-    int page_ = 0;
-    AwLookAndFeel look_;
-    juce::TextButton home_{"Connection"}, settingsButton_{"Settings"}, diagnosticsButton_{"Diagnostics"},
-        action_{"Pair a new phone"};
-    juce::TextButton connect_{"Connect"}, sound_{"Windows Sound settings"}, copy_{"Copy diagnostics"},
-        forget_{"Forget selected device"}, source_{"Source & licence"},
-        permission_{"iPhone permission settings"};
-    juce::ComboBox devices_, mode_, quality_, paired_, capture_;
-    juce::TextEditor address_, code_, name_;
-    juce::Slider volume_, reserve_;
-    juce::ToggleButton mute_{"Mute microphone"}, mix_{"Mix with other phone audio"},
-        background_{"Keep playing when I switch apps"}, aec_{"Echo cancellation"},
-        notifications_{"Show connection notifications"}, autostart_{"Start with Windows"},
-        allSound_{"Use iPhone for all PC sound"}, mirror_{"Also play on this PC's speakers"},
-        autoRevert_{"Restore PC sound on disconnect"}, force44100_{"Use 44.1 kHz"},
-        autoConnect_{"Reconnect automatically"};
-    juce::Label error_, subtitle_, pairHint_;
-    juce::Viewport viewport_;
-    juce::Component settingsContent_;
-    std::string lastQr_;
-    std::unique_ptr<qrcodegen::QrCode> qr_;
-    std::vector<Device> devicesCache_;
-    bool connectedBefore_ = false, loading_ = false, allSoundApplied_ = false;
+    const bool phone_;
+    Page page_ = Page::home;
+    ui::LookAndFeel look_;
     bool dark_ = true;
-};
-} // namespace aw
+    std::optional<Preview> preview_;
 
-namespace aw {
+    class Body final : public juce::Component {
+      public:
+        std::vector<juce::Rectangle<int>> cards;
+        void paint(juce::Graphics&) override;
+    };
+    juce::Viewport viewport_;
+    Body body_;
+    juce::Array<juce::Component*> shown_;
+    // Layout cursor.
+    int x_ = 0, y_ = 0, width_ = 0, cardTop_ = 0;
+    juce::OwnedArray<ui::Text> texts_;
+    int textsUsed_ = 0;
+    Rows rows_;
+
+    ui::Action settingsButton_{"Settings", ui::Action::Style::round, ui::Icon::sliders},
+        backButton_{"Back", ui::Action::Style::round, ui::Icon::back};
+    // Finding and pairing.
+    ui::Action scan_{"Scan QR code", ui::Action::Style::primary, ui::Icon::camera},
+        connect_{"Connect", ui::Action::Style::primary},
+        searchAgain_{"Search again", ui::Action::Style::quiet, ui::Icon::refresh},
+        newCode_{"Show a new code", ui::Action::Style::primary, ui::Icon::refresh},
+        stop_{"Stop trying", ui::Action::Style::secondary},
+        allowNetwork_{"Open iPhone Settings", ui::Action::Style::secondary};
+    ui::CodeEntry codeEntry_;
+    juce::TextEditor address_;
+    ui::QrView qr_;
+    ui::Progress countdown_;
+    ui::Badge badge_;
+    // Connected.
+    ui::Segments mode_;
+    juce::Slider volume_;
+    ui::Action mute_{"Mute microphone", ui::Action::Style::secondary, ui::Icon::microphone},
+        disconnect_{"Disconnect", ui::Action::Style::danger, ui::Icon::power};
+    ui::Meter inputMeter_, outputMeter_;
+    ui::Row allSound_, mirror_, sound_;
+    // Settings.
+    juce::TextEditor name_;
+    std::vector<std::unique_ptr<ui::Row>> quality_;
+    ui::Row autoConnect_, background_, aec_, mix_, force44100_, autostart_, notifications_, autoRevert_, permission_,
+        source_;
+    juce::ComboBox capture_;
+    juce::Slider reserve_;
+    ui::Action copy_{"Copy diagnostics", ui::Action::Style::secondary};
+    ui::Text *countdownText_ = nullptr, *reserveText_ = nullptr, *statsText_ = nullptr, *routeText_ = nullptr;
+
+    Device chosen_;
+    bool attempting_ = false, attemptHadCode_ = false;
+    std::string forgetting_, signature_, localError_;
+    int renewals_ = 0;
+    double searchStarted_ = 0;
+    ScreenInsets insets_;
+    bool dirty_ = true, resetScroll_ = false, loading_ = false, connectedBefore_ = false;
+};
 int renderUi(const juce::File&);
-}
+} // namespace aw

@@ -2,9 +2,11 @@
 #include "core/AudioRing.h"
 #include "core/Control.h"
 #include "core/Pairing.h"
+#include "core/Probe.h"
 #include "core/SecureTransport.h"
 #include "core/Session.h"
 #include "core/Transport.h"
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <functional>
@@ -244,11 +246,56 @@ void audioTests(int phoneRate = 48000) {
     p.stop();
     f.stop();
 }
+void probeTests() {
+    const auto nonce = randomId();
+    const auto question = makeProbe(nonce);
+    check(question.size() == probeSize && readProbe(question.data(), question.size()) == nonce,
+          "discovery question round trip");
+    check(!readProbe(question.data(), question.size() - 1), "short discovery question rejected");
+    auto altered = question;
+    altered[0] ^= 1;
+    check(!readProbe(altered.data(), altered.size()), "altered discovery question rejected");
+    const Device pc{randomId(), "Living room PC", "", 47821};
+    const auto answer = makeProbeReply(nonce, pc);
+    const auto found = readProbeReply(answer.data(), answer.size(), nonce);
+    check(found && found->id == pc.id && found->name == pc.name && found->port == pc.port &&
+              found->host.empty(),
+          "discovery answer round trip");
+    check(!readProbeReply(answer.data(), answer.size(), randomId()), "answer to another question rejected");
+    check(!readProbeReply(answer.data(), 40, nonce), "short discovery answer rejected");
+    const auto longest = makeProbeReply(nonce, {pc.id, std::string(200, 'x'), "", 65535});
+    check(longest.size() <= probeSize, "discovery answer never longer than the question");
+    auto badPort = makeProbeReply(nonce, {pc.id, "PC", "", 0});
+    check(!readProbeReply(badPort.data(), badPort.size(), nonce), "discovery answer port range");
+    check(parseIpv4("192.168.1.20") && formatIpv4(*parseIpv4("192.168.1.20")) == "192.168.1.20",
+          "IPv4 round trip");
+    for (const char* bad : {"", "1.2.3", "1.2.3.256", "1.2.3.4.5", "1.2.3.4 ", "fe80::1", "pc.local"})
+        check(!parseIpv4(bad), "malformed IPv4 rejected");
+    check(privateIpv4(*parseIpv4("172.31.0.1")) && !privateIpv4(*parseIpv4("172.32.0.1")) &&
+              !privateIpv4(*parseIpv4("100.64.0.1")),
+          "private address ranges");
+    auto has = [](const std::vector<std::uint32_t>& list, const char* network) {
+        return std::count(list.begin(), list.end(), *parseIpv4(network)) == 1;
+    };
+    // Phone on a Wi-Fi network, PC on a separate wired one.
+    auto plan = planSearch({"10.0.7.20"}, {});
+    check(has(plan.near, "10.0.7.0") && has(plan.near, "192.168.1.0") && has(plan.near, "192.168.0.0"),
+          "search covers own and common networks");
+    check(!has(plan.wide, "10.0.7.0") && has(plan.wide, "10.0.1.0") && has(plan.wide, "192.168.86.0"),
+          "wide search adds networks once");
+    plan = planSearch({"192.168.1.5"}, {"172.16.9.4", "192.168.1.20", "8.8.8.8", "pc.local"});
+    check(plan.near.front() == *parseIpv4("172.16.9.0") && has(plan.near, "192.168.1.0") &&
+              !std::count(plan.near.begin(), plan.near.end(), *parseIpv4("8.8.8.0")),
+          "paired PC network first, public addresses never");
+    check(planSearch({}, {"192.168.1.20"}).near.empty() && planSearch({"8.8.8.8"}, {}).near.empty(),
+          "no search away from a private network");
+}
 int main() {
     try {
         initializeCrypto();
         check(displayName(std::string(63, 'a') + "\xc3\xa9") == std::string(63, 'a'), "UTF-8 name boundary");
         pairingTests();
+        probeTests();
         secureTests();
         sessionTests();
         controlTests();
@@ -257,7 +304,7 @@ int main() {
         audioTests(44100);
         std::cout
             << "PASS: " << checks
-            << " checks (pairing, encryption, replay, state, control, concurrent ring, bidirectional Opus)\n";
+            << " checks (pairing, discovery, encryption, replay, state, control, concurrent ring, bidirectional Opus)\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "FAIL: " << e.what() << " (after " << checks << " checks)\n";

@@ -29,7 +29,7 @@ class MdnsWindows final : public Discovery {
         running_ = true;
         thread_ = std::thread([this] { run(); });
     }
-    void browse(std::function<void(Device)> found) override {
+    void browse(std::function<void(Device)> found, std::function<void(bool)>) override {
         found_ = std::move(found);
     }
     void stop() override {
