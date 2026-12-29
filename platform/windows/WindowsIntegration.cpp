@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
+#include <qos2.h>
 #include "WindowsIntegration.h"
 #include "platform/AudioPlatform.h"
 #include "app/Settings.h"
@@ -9,6 +12,22 @@
 #include <wrl/client.h>
 namespace aw {
 using Microsoft::WRL::ComPtr;
+std::shared_ptr<void> prioritizeVoice(int socket, const std::string& host, std::uint16_t port) {
+    sockaddr_in to{};
+    to.sin_family = AF_INET;
+    to.sin_port = htons(port);
+    QOS_VERSION version{1, 0};
+    HANDLE qos = nullptr;
+    if (inet_pton(AF_INET, host.c_str(), &to.sin_addr) != 1 || !QOSCreateHandle(&version, &qos))
+        return {};
+    std::shared_ptr<void> priority(qos, [](void* handle) { QOSCloseHandle(handle); });
+    // Non-adaptive: Windows only marks the packets, without test traffic to measure the network.
+    QOS_FLOWID flow = 0;
+    if (!QOSAddSocketToFlow(qos, static_cast<SOCKET>(socket), reinterpret_cast<sockaddr*>(&to),
+                            QOSTrafficTypeVoice, QOS_NON_ADAPTIVE_FLOW, &flow))
+        return {};
+    return priority;
+}
 // Windows has no documented API for the default-device convenience toggle.
 // Isolate the established PolicyConfig interface and fail with a Sound settings action.
 struct IPolicyConfig : IUnknown {

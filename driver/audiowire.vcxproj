@@ -10,7 +10,7 @@
     <ProjectGuid>{8A509E6C-42E1-4B19-9ECB-74B163143151}</ProjectGuid>
     <ProjectName>audiowire</ProjectName><RootNamespace>AudioWire</RootNamespace>
     <WindowsTargetPlatformVersion>10.0.26100.0</WindowsTargetPlatformVersion>
-    <InfTimeStamp Condition="'$(InfTimeStamp)'==''">0.1.1.0</InfTimeStamp>
+    <InfTimeStamp Condition="'$(InfTimeStamp)'==''">0.1.2.0</InfTimeStamp>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
   <PropertyGroup Label="Configuration">

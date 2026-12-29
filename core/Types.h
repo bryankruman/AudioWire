@@ -19,16 +19,17 @@ struct AudioPreset {
     int speakerBitrate, micBitrate, bufferMs;
     bool pcm;
 };
+// 40 ms is the least that lets a lost packet be asked for again before it is due.
 inline AudioPreset preset(Quality q) {
     switch (q) {
     case Quality::high:
-        return {160000, 64000, 20, false};
+        return {160000, 64000, 40, false};
     case Quality::maximum:
-        return {0, 0, 20, true};
+        return {0, 0, 40, true};
     case Quality::voice:
-        return {32000, 32000, 30, false};
+        return {32000, 32000, 40, false};
     default:
-        return {96000, 48000, 20, false};
+        return {96000, 48000, 40, false};
     }
 }
 inline std::string displayName(const std::string& value) {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <windows.h>
 #include "WindowsIntegration.h"
+#include "DriverQueue.h"
 #include "core/AudioRing.h"
 #include "driver/shared/AwProtocol.h"
 #include "platform/AudioPlatform.h"
@@ -482,7 +483,9 @@ class WinAudioBridge final : public AudioPlatform {
         float* output[] = {mic.data()};
         auto deadline = std::chrono::steady_clock::now();
         int retry = 0;
-        int statsTick = 0;
+        DriverQueue driverQueue;
+        std::array<short, AW_BLOCK_SAMPLES> leftOut{};
+        bool skipped = false;
         bool speakerPrimed = false;
         int emptySpeakerTicks = 0;
         constexpr std::size_t kSpeakerTarget = 960; // 20 ms jitter cushion
@@ -549,23 +552,42 @@ class WinAudioBridge final : public AudioPlatform {
                 for (int i = 0; i < 480; ++i)
                     block.samples[i] = static_cast<short>(std::clamp(mic[i], -1.0f, 1.0f) * 32767);
                 DWORD done = 0;
-                if (!DeviceIoControl(driver, IOCTL_AUDIOWIRE_WRITE, &block, sizeof(block), nullptr, 0, &done,
-                                     nullptr)) {
+                AW_STATS stats{};
+                auto step = DriverQueue::Step::write;
+                if (DeviceIoControl(driver, IOCTL_AUDIOWIRE_STATS, nullptr, 0, &stats, sizeof(stats), &done,
+                                    nullptr) &&
+                    done == sizeof(stats)) {
+                    driverQueued_.store(stats.queued, std::memory_order_relaxed);
+                    driverUnderruns_.store(stats.underruns, std::memory_order_relaxed);
+                    driverOverruns_.store(stats.overruns, std::memory_order_relaxed);
+                    step = driverQueue.next(stats.queued);
+                }
+                auto write = [&](AW_AUDIO_BLOCK& b) {
+                    return DeviceIoControl(driver, IOCTL_AUDIOWIRE_WRITE, &b, sizeof(b), nullptr, 0, &done,
+                                           nullptr) != FALSE;
+                };
+                bool written = true;
+                if (step == DriverQueue::Step::skip) {
+                    if (!skipped)
+                        std::copy_n(block.samples, leftOut.size(), leftOut.begin());
+                    skipped = true;
+                } else {
+                    if (step == DriverQueue::Step::restart) {
+                        AW_AUDIO_BLOCK silence{};
+                        silence.version = AW_ABI_VERSION;
+                        silence.count = AW_BLOCK_SAMPLES;
+                        DeviceIoControl(driver, IOCTL_AUDIOWIRE_RESET, nullptr, 0, nullptr, 0, &done, nullptr);
+                        written = write(silence) && write(silence);
+                    } else if (skipped)
+                        joinBlocks(leftOut.data(), block.samples, static_cast<int>(leftOut.size()));
+                    skipped = false;
+                    written = written && write(block);
+                }
+                if (!written) {
                     CloseHandle(driver);
                     driver = INVALID_HANDLE_VALUE;
                     driverActive_.store(false);
                     hasMic_ = cableWriter != nullptr;
-                } else if (++statsTick >= 10) {
-                    statsTick = 0;
-                    AW_STATS stats{};
-                    DWORD statsBytes = 0;
-                    if (DeviceIoControl(driver, IOCTL_AUDIOWIRE_STATS, nullptr, 0, &stats, sizeof(stats),
-                                        &statsBytes, nullptr) &&
-                        statsBytes == sizeof(stats)) {
-                        driverQueued_.store(stats.queued, std::memory_order_relaxed);
-                        driverUnderruns_.store(stats.underruns, std::memory_order_relaxed);
-                        driverOverruns_.store(stats.overruns, std::memory_order_relaxed);
-                    }
                 }
             } else
                 writeOutput(cableClient, cableWriter, mic.data(), nullptr, nullptr);

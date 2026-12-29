@@ -4,14 +4,24 @@
 #include "shared/AwSample.h"
 #include <wdmsec.h>
 namespace {
-PDEVICE_OBJECT device = nullptr;
+// The feed device exists only while an audio adapter does. Windows keeps a driver in
+// memory for as long as it owns any device, so one that outlived the adapter would stop
+// an upgrade from replacing audiowire.sys without a restart.
+// A handle left open keeps an old device alive after it is deleted, so requests are told
+// apart by device type, a private value that no PortCls device has, and not by `device`.
+constexpr DEVICE_TYPE kFeedType = 0xA1D0;
+struct Feed {
+    LONG owned; // one handle at a time
+};
+PDEVICE_OBJECT device = nullptr; // the current one; null while there is none
+ULONG adapters = 0;              // guarded by lifetime, like creating and deleting `device`
+KEVENT lifetime;
 UNICODE_STRING link;
 PDRIVER_DISPATCH previous[IRP_MJ_MAXIMUM_FUNCTION + 1]{};
 KSPIN_LOCK lock;
 SHORT samples[AW_RING_SAMPLES]{};
 ULONG readPosition = 0, writePosition = 0, queued = 0;
 ULONGLONG underruns = 0, overruns = 0;
-LONG owned = 0;
 bool primed = false;
 SHORT lastSample = 0;
 constexpr ULONG kTargetMin = 960;   // 20 ms pre-buffer before streaming
@@ -35,22 +45,30 @@ NTSTATUS complete(PIRP irp, NTSTATUS status, ULONG_PTR bytes = 0) {
 }
 NTSTATUS dispatch(PDEVICE_OBJECT object, PIRP irp) {
     auto stack = IoGetCurrentIrpStackLocation(irp);
-    if (object != device)
+    if (object->DeviceType != kFeedType)
         return previous[stack->MajorFunction](object, irp);
+    auto feed = static_cast<Feed*>(object->DeviceExtension);
+    const bool current = object == device;
     switch (stack->MajorFunction) {
     case IRP_MJ_CREATE:
-        if (InterlockedCompareExchange(&owned, 1, 0))
+        if (!current)
+            return complete(irp, STATUS_DEVICE_REMOVED);
+        if (InterlockedCompareExchange(&feed->owned, 1, 0))
             return complete(irp, STATUS_SHARING_VIOLATION);
         reset();
         return complete(irp, STATUS_SUCCESS);
     case IRP_MJ_CLEANUP:
-        reset();
+        if (current)
+            reset();
         return complete(irp, STATUS_SUCCESS);
     case IRP_MJ_CLOSE:
-        reset();
-        InterlockedExchange(&owned, 0);
+        if (current)
+            reset();
+        InterlockedExchange(&feed->owned, 0);
         return complete(irp, STATUS_SUCCESS);
     case IRP_MJ_DEVICE_CONTROL: {
+        if (!current) // makes the app close its handle and look for the new device
+            return complete(irp, STATUS_DEVICE_REMOVED);
         const ULONG code = stack->Parameters.DeviceIoControl.IoControlCode;
         if (code == IOCTL_AUDIOWIRE_RESET) {
             reset();
@@ -108,38 +126,64 @@ NTSTATUS dispatch(PDEVICE_OBJECT object, PIRP irp) {
     }
 }
 
-} // namespace
-NTSTATUS AwFeedInitialize(PDRIVER_OBJECT driver) {
-    KeInitializeSpinLock(&lock);
+NTSTATUS create(PDRIVER_OBJECT driver) {
     UNICODE_STRING name, sddl;
     RtlInitUnicodeString(&name, L"\\Device\\AudioWireFeed");
     RtlInitUnicodeString(&link, L"\\DosDevices\\AudioWireFeed");
     RtlInitUnicodeString(&sddl, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)");
-    NTSTATUS status = IoCreateDeviceSecure(driver, 0, &name, FILE_DEVICE_UNKNOWN, FILE_DEVICE_SECURE_OPEN,
-                                           FALSE, &sddl, &deviceClass, &device);
+    PDEVICE_OBJECT created = nullptr;
+    NTSTATUS status = IoCreateDeviceSecure(driver, sizeof(Feed), &name, kFeedType, FILE_DEVICE_SECURE_OPEN,
+                                           FALSE, &sddl, &deviceClass, &created);
     if (!NT_SUCCESS(status))
         return status;
-    device->Flags |= DO_BUFFERED_IO;
+    created->Flags |= DO_BUFFERED_IO;
     status = IoCreateSymbolicLink(&link, &name);
     if (!NT_SUCCESS(status)) {
-        IoDeleteDevice(device);
-        device = nullptr;
+        IoDeleteDevice(created);
         return status;
     }
+    reset();
+    InterlockedExchangePointer(reinterpret_cast<PVOID volatile*>(&device), created);
+    created->Flags &= ~DO_DEVICE_INITIALIZING;
+    return STATUS_SUCCESS;
+}
+void destroy() {
+    auto old = static_cast<PDEVICE_OBJECT>(
+        InterlockedExchangePointer(reinterpret_cast<PVOID volatile*>(&device), nullptr));
+    IoDeleteSymbolicLink(&link);
+    // The app writes every 10 ms and closes its handle when a write fails. Give it a
+    // moment: a handle that is still open keeps the driver loaded. One that stays open
+    // is safe, as Windows then deletes the device when it is closed.
+    auto feed = static_cast<Feed*>(old->DeviceExtension);
+    LARGE_INTEGER wait;
+    wait.QuadPart = -20 * 10000; // 20 ms
+    for (int i = 0; i < 25 && InterlockedCompareExchange(&feed->owned, 0, 0); ++i)
+        KeDelayExecutionThread(KernelMode, FALSE, &wait);
+    IoDeleteDevice(old);
+}
+} // namespace
+void AwFeedInitialize(PDRIVER_OBJECT driver) {
+    KeInitializeSpinLock(&lock);
+    KeInitializeEvent(&lifetime, SynchronizationEvent, TRUE);
     for (ULONG i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; ++i)
         previous[i] = driver->MajorFunction[i];
     const UCHAR majors[] = {IRP_MJ_CREATE, IRP_MJ_CLOSE, IRP_MJ_CLEANUP, IRP_MJ_DEVICE_CONTROL};
     for (auto major : majors)
         driver->MajorFunction[major] = dispatch;
-    device->Flags &= ~DO_DEVICE_INITIALIZING;
-    return STATUS_SUCCESS;
 }
-void AwFeedShutdown() {
-    if (device) {
-        IoDeleteSymbolicLink(&link);
-        IoDeleteDevice(device);
-        device = nullptr;
-    }
+NTSTATUS AwFeedAddAdapter(PDRIVER_OBJECT driver) {
+    KeWaitForSingleObject(&lifetime, Executive, KernelMode, FALSE, nullptr);
+    const NTSTATUS status = adapters ? STATUS_SUCCESS : create(driver);
+    if (NT_SUCCESS(status))
+        ++adapters;
+    KeSetEvent(&lifetime, IO_NO_INCREMENT, FALSE);
+    return status;
+}
+void AwFeedRemoveAdapter() {
+    KeWaitForSingleObject(&lifetime, Executive, KernelMode, FALSE, nullptr);
+    if (adapters && --adapters == 0)
+        destroy();
+    KeSetEvent(&lifetime, IO_NO_INCREMENT, FALSE);
 }
 void AwFeedRead(PUCHAR output, ULONG bytes, PWAVEFORMATEXTENSIBLE format) {
     RtlZeroMemory(output, bytes);

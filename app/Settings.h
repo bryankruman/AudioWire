@@ -16,4 +16,6 @@ struct Settings {
     void save() const;
 };
 juce::File settingsDirectory();
+// The latency slider's steps of 5 ms. Playback needs at least 10 ms, so 0 (automatic) is followed by 10.
+int reserveStep(double ms);
 } // namespace aw

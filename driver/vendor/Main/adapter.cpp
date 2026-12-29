@@ -93,7 +93,6 @@ Environment:
 
     DPF(D_TERSE, ("[DriverUnload]"));
 
-    AwFeedShutdown();
     ReleaseRegistryStringBuffer();
 
     if (DriverObject == NULL)
@@ -315,8 +314,7 @@ Return Value:
     //
     gPCDriverUnloadRoutine = DriverObject->DriverUnload;
     DriverObject->DriverUnload = DriverUnload;
-    ntStatus = AwFeedInitialize(DriverObject);
-    if (!NT_SUCCESS(ntStatus)) goto Done;
+    AwFeedInitialize(DriverObject);
 
     //
     // All done.
@@ -327,7 +325,6 @@ Done:
 
     if (!NT_SUCCESS(ntStatus))
     {
-        AwFeedShutdown();
         if (gPCDriverUnloadRoutine != NULL) gPCDriverUnloadRoutine(DriverObject);
         if (WdfGetDriver() != NULL)
         {
@@ -387,6 +384,12 @@ Return Value:
 
     maxObjects = g_MaxMiniports;
 
+    ntStatus = AwFeedAddAdapter(DriverObject);
+    if (!NT_SUCCESS(ntStatus))
+    {
+        return ntStatus;
+    }
+
     // Tell the class driver to add the device.
     //
     ntStatus = 
@@ -398,6 +401,11 @@ Return Value:
             maxObjects,
             0
         );
+
+    if (!NT_SUCCESS(ntStatus))
+    {
+        AwFeedRemoveAdapter();
+    }
 
     return ntStatus;
 } // AddDevice
@@ -803,6 +811,13 @@ Return Value:
             
             ext->m_pCommon->Release();
             ext->m_pCommon = NULL;
+        }
+
+        // Before PortCls deletes the adapter's device: Windows unloads the
+        // driver only if no device of its own is left at that point.
+        if (stack->MinorFunction == IRP_MN_REMOVE_DEVICE)
+        {
+            AwFeedRemoveAdapter();
         }
         break;
 

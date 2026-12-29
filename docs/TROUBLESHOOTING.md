@@ -28,7 +28,9 @@ If the phone's microphone permission was declined, enable it in iPhone Settings 
 
 ## Audio breaks up
 
-Prefer a strong 5 GHz network. Start with Balanced quality. Increase the latency/stability reserve in Settings if needed; zero means automatic. Max quality sends PCM and needs more bandwidth. Low-power or hot iPhones use the voice preset.
+Prefer a strong 5 GHz network. Start with Balanced quality. Increase the latency/stability reserve in Settings if needed; it moves in steps of 5 ms from 10 ms, and all the way left is automatic. Max quality sends PCM and needs more bandwidth. Low-power or hot iPhones use the voice preset.
+
+**Copy diagnostics** tells where the trouble is. "Longest wait for audio" and "Lost by the other device" point to the network; "Playback dropouts" counts the gaps heard on that device. To measure the link itself, run `scripts/measure-link.ps1` on the PC with the iPhone's and the router's addresses: trouble at the iPhone but not at the router is its Wi-Fi connection. A phone that looks for other networks goes quiet for 100 ms or more at a time.
 
 The diagnostics latency is control-channel round-trip time. It does not include the audio pipeline or the speaker-to-microphone path and must not be used to claim the product's acoustic latency target.
 

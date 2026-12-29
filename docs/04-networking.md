@@ -54,8 +54,9 @@ Inherited from SonoBus/AOO, configured for one peer:
 | Frame size | 10 ms (480 samples @ 48 kHz) | no |
 | PC→phone bitrate | 96 kb/s stereo ("Balanced"); 160 kb/s ("High"); PCM 16-bit ("Max, wired-quality LAN only") | preset |
 | Phone→PC bitrate | 48 kb/s mono voice ("Balanced"); 64 kb/s ("High") | preset |
-| Jitter buffer | AOO auto mode (`AutoNetBufferMode::AutoFull` equivalent) starting at 20 ms | "Advanced → Latency vs stability" slider, default Auto |
+| Jitter buffer | AOO auto mode (`AutoNetBufferMode::AutoFull` equivalent) starting at 40 ms. Changing it restarts the stream, which is heard, so it grows only for losses a larger buffer would have prevented and shrinks only while nothing is playing (`core/Transport.cpp`) | "Advanced → Latency vs stability" slider, default Auto |
 | Packet loss handling | Opus PLC (built in) + AOO resend window for control messages | no |
+| Wi-Fi priority | Both apps mark their audio packets as voice, so an access point with WMM (Wi-Fi Multimedia) sends them ahead of ordinary traffic: qWAVE on Windows (DSCP 56), `SO_NET_SERVICE_TYPE` on the iPhone. Diagnostics say whether the system accepted the request | no |
 | Clock drift | AOO dynamic resampling in the sink | no |
 
 Control channel — AOO reliable messages (already used by SonoBus for chat and latency matching):

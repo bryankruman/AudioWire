@@ -47,6 +47,7 @@ else()
     target_link_libraries(sodium PUBLIC Threads::Threads)
 endif()
 aw_dependency(aoo essej/aoo a16c3531d119370be2de21998458e0d17c4d346f)
+include(${CMAKE_CURRENT_LIST_DIR}/AooCompatibility.cmake)
 set(aoo_src ${aoo_SOURCE_DIR}/lib/src)
 add_library(aw_aoo STATIC
     ${aoo_src}/codec_opus.cpp ${aoo_src}/codec_pcm.cpp ${aoo_src}/common.cpp

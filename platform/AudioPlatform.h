@@ -48,6 +48,9 @@ class AudioPlatform {
 enum class MicPermission { undetermined, granted, denied };
 std::unique_ptr<AudioPlatform> makeAudioPlatform();
 int runAudioTest();
+// Asks Wi-Fi to send this socket's packets to the address ahead of ordinary traffic. Ends when the result is
+// released. Null when the system refuses; sound then travels as ordinary traffic.
+std::shared_ptr<void> prioritizeVoice(int socket, const std::string& host, std::uint16_t port);
 std::string defaultDeviceName();
 void setAutostart(bool);
 void openSoundSettings();

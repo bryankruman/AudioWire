@@ -29,7 +29,9 @@ These checks have run locally on the Windows development host. The final package
 | Windows x64 app/helper/feed-tool compilation | CMake Release build with portable w64devkit GCC 16.2.0 |
 | Core CTest | Pairing and gate behavior, malformed inputs, encryption/authentication/replay, session backoff, control validation, concurrent audio ring, real bidirectional encrypted Opus, and 44.1-to-48 kHz exchange |
 | App network CTest | Real TCP and UDP on localhost: abandoned exchanges consume attempts; wrong codes fail; unconfirmed pairs are not stored; a second phone is rejected; differing initial modes reconcile; volume and live mute/unmute work; spoof packets fail; explicit and automatic stored-key reconnect work; forget removes remembered pairs |
-| Driver ABI CTest | Request structure sizes and buffered-I/O layout; all 65,536 PCM16-to-float conversions match exactly |
+| Audio stress CTest | 21 kinds of trouble (lost, late and stalled packets, clock drift, a busy PC, small phone buffers) between a PC and a phone transport in simulated time; fails when a listener would hear more gaps than allowed. `audio_stress --trace NAME ping.csv` replays a link recorded with `scripts/measure-link.ps1`; `--timing` checks this PC's real-time scheduling |
+| Driver feed CTest | `driver/AwFeed.cpp` against a stand-in for the kernel: the control device comes and goes with the audio adapter, including while a program has it open |
+| Driver ABI CTest | Request structure sizes and buffered-I/O layout; all 65,536 PCM16-to-float conversions match exactly; the app keeps the microphone delay under 70 ms with driver 0.1.0.0, which can stay loaded until a restart |
 | Windows audio smoke check | Existing WASAPI loopback opens and 10 ms callbacks run; microphone injection disabled |
 | UI rendering | Windows connection/settings/diagnostics and a narrow phone layout rendered in light/dark themes and inspected |
 | Native x64/ARM64 driver builds | Clean VS 2026 Build Tools/MSVC 19.50.35729, SDK/WDK 10.0.28000.0 Release builds: zero warnings/errors; INF verification and explicit Windows target catalog checks pass; unsigned packages |

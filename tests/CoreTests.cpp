@@ -233,6 +233,11 @@ void audioTests(int phoneRate = 48000) {
     }
     check(speaker, "real encrypted Opus speaker direction");
     check(microphone, "real encrypted Opus microphone direction");
+    // Saving settings applies the quality again; that must not restart the stream.
+    pcPackets.clear();
+    p.setQuality(Quality::balanced);
+    p.sendPending();
+    check(pcPackets.empty(), "unchanged quality does not restart the stream");
     p.setQuality(Quality::high);
     f.setQuality(Quality::maximum);
     // Oversized callbacks (e.g. iOS lock-screen 1024-frame slices) must chunk safely without overflowing AOO.

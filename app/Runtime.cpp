@@ -638,6 +638,7 @@ void Runtime::establish(std::unique_ptr<juce::StreamingSocket> socket, const Dev
             udp_->write(str(remote_.host), remotePort_, b.data(), static_cast<int>(b.size()));
         });
     transport_->setBufferMs(settings().bufferMs);
+    voicePriority_ = prioritizeVoice(udp_->getRawSocketHandle(), remote_.host, remotePort_);
     transport_->start();
     gateFrames_ = static_cast<int>(rate_.load() / 2);
     realtime_.store(transport_.get());
@@ -664,6 +665,7 @@ void Runtime::teardown(bool retry) {
         juce::Thread::sleep(1);
     disconnectRequested_ = false;
     transport_.reset();
+    voicePriority_.reset();
     audioSecure_.reset();
     controlSecure_.reset();
     control_.reset();
@@ -752,7 +754,11 @@ void Runtime::publish() {
     snapshot_.packets = packets_;
     snapshot_.rejected = rejected_;
     snapshot_.lost = transport_ ? transport_->lostBlocks() : 0;
-    snapshot_.bufferMs = transport_ ? transport_->bufferMs() : 20;
+    snapshot_.bufferMs = transport_ ? transport_->bufferMs() : 40;
+    snapshot_.dropouts = transport_ ? transport_->dropouts() : 0;
+    snapshot_.remoteLost = transport_ ? transport_->remoteLostBlocks() : 0;
+    snapshot_.voicePriority = voicePriority_ != nullptr;
+    snapshot_.longestWaitMs = transport_ ? transport_->longestWaitMs() : 0;
 }
 void Runtime::run() {
     std::array<uint8_t, 65536> receiveBuffer{};
@@ -898,6 +904,10 @@ std::string Runtime::diagnostics() const {
            " ms (not acoustic latency)\nAudio packets: " + std::to_string(s.packets) +
            "\nRejected packets: " + std::to_string(s.rejected) +
            "\nLost audio blocks: " + std::to_string(s.lost) +
+           "\nLost by the other device: " + std::to_string(s.remoteLost) +
+           "\nPlayback dropouts: " + std::to_string(s.dropouts) +
+           "\nLongest wait for audio: " + std::to_string(s.longestWaitMs) + " ms" +
+           "\nWi-Fi voice priority: " + (s.voicePriority ? "requested" : "off") +
            "\nAudio reserve: " + std::to_string(s.bufferMs) +
            " ms\nQuality: " + std::to_string(static_cast<int>(own.quality)) +
            "\nFinding PCs on other subnets: " +
@@ -920,6 +930,12 @@ int runNetworkTest() {
             }
             return predicate();
         };
+        for (double ms = 0; ms <= 100; ms += 0.25) {
+            const int step = reserveStep(ms);
+            require(step % 5 == 0 && step != 5 && step <= 100 && std::abs(step - ms) <= 5, "latency slider steps");
+        }
+        require(reserveStep(0) == 0 && reserveStep(5) == 10 && reserveStep(81) == 80 && reserveStep(100) == 100,
+                "latency slider positions");
         Settings settings;
         settings.id = randomId();
         settings.name = "Network test PC";

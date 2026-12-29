@@ -76,4 +76,8 @@ void Settings::save() const {
         !temp.overwriteTargetFileWithTemporary())
         throw std::runtime_error("Cannot save settings");
 }
+int reserveStep(double ms) {
+    const int step = juce::jlimit(0, 20, juce::roundToInt(ms / 5)) * 5;
+    return step == 5 ? (ms < 5 ? 0 : 10) : step;
+}
 } // namespace aw

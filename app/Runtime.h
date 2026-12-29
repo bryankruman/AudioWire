@@ -22,8 +22,9 @@ struct Snapshot {
     bool bonjourBlocked = false;
     std::vector<Device> devices;
     double latencyMs = 0, battery = -1;
-    uint64_t packets = 0, rejected = 0, lost = 0;
-    int bufferMs = 20;
+    uint64_t packets = 0, rejected = 0, lost = 0, dropouts = 0, remoteLost = 0;
+    int bufferMs = 40, longestWaitMs = 0;
+    bool voicePriority = false;
     bool micAvailable = false, muted = false;
     float input = 0, output = 0, volume = 0.8f;
     int triesLeft = 5, pairSeconds = 0;
@@ -97,6 +98,7 @@ class Runtime : private juce::Thread {
     std::unique_ptr<Discovery> discovery_;
     std::unique_ptr<juce::StreamingSocket> listener_, control_;
     std::unique_ptr<juce::DatagramSocket> udp_, probe_;
+    std::shared_ptr<void> voicePriority_;
     std::unique_ptr<Finder> finder_;
     struct Sighting {
         std::optional<Device> bonjour, routed;

@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "core/Discovery.h"
+#include "platform/AudioPlatform.h"
 #import <Foundation/Foundation.h>
 #import <Network/Network.h>
 #include <arpa/inet.h>
 #include <dns_sd.h>
 #include <mutex>
+#include <sys/socket.h>
 @interface AwResolver : NSObject <NSNetServiceDelegate>
 @property(nonatomic, strong) NSMutableDictionary<NSString*, NSNetService*>* services;
 @property(nonatomic, copy) void (^found)(NSDictionary*);
@@ -139,5 +141,12 @@ class NwBrowserDiscovery final : public Discovery {
 };
 std::unique_ptr<Discovery> makeDiscovery() {
     return std::make_unique<NwBrowserDiscovery>();
+}
+std::shared_ptr<void> prioritizeVoice(int socket, const std::string&, std::uint16_t) {
+    // This socket only ever carries AudioWire's sound, so the mark can stay for its lifetime.
+    const int voice = NET_SERVICE_TYPE_VO;
+    if (setsockopt(socket, SOL_SOCKET, SO_NET_SERVICE_TYPE, &voice, sizeof(voice)) != 0)
+        return {};
+    return std::make_shared<int>(voice);
 }
 } // namespace aw

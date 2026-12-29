@@ -108,7 +108,9 @@ MainView::MainView(Runtime& runtime, AudioPlatform* audio, bool phone)
         slider->setMouseDragSensitivity(200);
     }
     volume_.setRange(0, 1, 0.01);
-    reserve_.setRange(0, 100, 1);
+    reserve_.setNormalisableRange({0, 100, [](double a, double b, double t) { return a + (b - a) * t; },
+                                   [](double a, double b, double v) { return (v - a) / (b - a); },
+                                   [](double, double, double v) { return reserveStep(v); }});
 
     settingsButton_.onClick = [this] {
         loadSettings();
