@@ -56,11 +56,12 @@ Inherited from SonoBus/AOO, configured for one peer:
 | Phone→PC bitrate | 48 kb/s mono voice ("Balanced"); 64 kb/s ("High") | preset |
 | Jitter buffer | AOO auto mode (`AutoNetBufferMode::AutoFull` equivalent) starting at 40 ms. Changing it restarts the stream, which is heard, so it grows only for losses a larger buffer would have prevented and shrinks only while nothing is playing (`core/Transport.cpp`) | "Advanced → Latency vs stability" slider, default Auto |
 | Packet loss handling | Opus PLC (built in) + AOO resend window for control messages | no |
-| Wi-Fi priority | Both apps mark their audio packets as voice, so an access point with WMM (Wi-Fi Multimedia) sends them ahead of ordinary traffic: qWAVE on Windows (DSCP 56), `SO_NET_SERVICE_TYPE` on the iPhone. Diagnostics say whether the system accepted the request | no |
-| Clock drift | AOO dynamic resampling in the sink | no |
+| Wi-Fi priority | On by default. Each device requests priority for its outgoing audio via qWAVE on Windows or `SO_NET_SERVICE_TYPE` on iPhone. The network decides how to treat the request. | Settings → Wi-Fi voice priority |
+| Clock drift | AOO dynamic resampling. The phone stages microphone and speaker samples separately in 10 ms blocks so iOS callback changes preserve the timing seen by AOO. | no |
 
-Control channel — AOO reliable messages (already used by SonoBus for chat and latency matching):
-`mute`, `volume`, `mode` (speaker/mic/both), `quality`, `latency_probe`, `rename`, `battery` (phone → PC, for the tray tooltip), `bye`.
+Automatic starts at 40 ms. Two waits within 90 seconds can raise the target above 80 ms, up to 200 ms. Larger reserves trade latency for fewer interruptions. Fixed values are rounded up to whole 10 ms codec blocks. Diagnostics count longer interruptions even when the reserve cannot cover them.
+
+Control messages use a separate encrypted TCP stream. After connection the app processes partial frames incrementally so audio can continue between fragments. An updated PC advertises `diagnostics` in its ready response. When the user taps **Send diagnostics**, the phone sends one UTF-8 report of up to 4096 bytes. Its length comes from the authenticated frame and the short text length byte is zero. The PC pairs it with a local snapshot in memory and returns `diagnosticsAck` with the same request ID. The phone waits up to five seconds for confirmation. Older peers keep the original controls and local copy option.
 
 ## Encryption
 

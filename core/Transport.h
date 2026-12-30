@@ -19,6 +19,8 @@ class Transport {
     // The same with a given OSC time, so a test can run minutes of audio in seconds.
     void process(const float* const* input, float* const* output, int frames, std::uint64_t oscTime) noexcept;
     void receive(const char*, int);
+    // Monotonic packet time, also used by the simulated link.
+    void receiveAt(const char*, int, std::int64_t arrivalMs);
     void sendPending();
     std::uint64_t lostBlocks() const {
         return lost_.load();
@@ -30,7 +32,10 @@ class Transport {
     std::uint64_t dropouts() const {
         return dropouts_.load();
     }
-    // Longest wait between two packets, not counting interruptions of over a second.
+    std::uint64_t longInterruptions() const {
+        return interruptions_.load();
+    }
+    // Includes interruptions longer than the adaptive buffer can cover.
     int longestWaitMs() const {
         return longestWait_.load();
     }
@@ -46,14 +51,17 @@ class Transport {
         return played_.load(std::memory_order_relaxed) * 1000 / rate_;
     }
     void restart(int ms);
-    void noteArrival();
+    void noteArrival(std::int64_t arrivalMs);
     void adaptBuffer();
     aoo::isource::pointer source_;
     aoo::isink::pointer sink_;
     Role role_;
     int channels_, rate_, maxFrames_;
+    // Only the audio thread touches the partial phone blocks.
+    std::vector<float> microphone_, left_, right_;
+    int captured_ = 0, remaining_ = 0;
     std::function<void(const char*, int)> send_;
-    std::atomic<std::uint64_t> lost_{0};
+    std::atomic<std::uint64_t> lost_{0}, interruptions_{0};
     std::atomic<std::uint64_t> dropouts_{0}, remoteLost_{0};
     std::atomic<int> buffer_{40}, longestWait_{0};
     // Audio played so far, and how much of the latest was silence. Written by the audio
@@ -67,6 +75,7 @@ class Transport {
     enum class Dry { no, waiting, stalled, missing } dry_ = Dry::no;
     std::int64_t lastArrival_ = -1, resumedAt_ = 0, periodStart_ = 0, minuteStart_ = 0;
     std::uint64_t seenLost_ = 0, lostThisMinute_ = 0;
-    int neededNow_ = 0, neededBefore_ = 0, longWaits_ = 0;
+    int neededNow_ = 0, neededBefore_ = 0;
+    std::int64_t previousLongWait_ = -1;
 };
 } // namespace aw

@@ -2,7 +2,7 @@
 #include <windows.h>
 #include "WindowsIntegration.h"
 #include "DriverQueue.h"
-#include "core/AudioRing.h"
+#include "core/AudioStats.h"
 #include "driver/shared/AwProtocol.h"
 #include "platform/AudioPlatform.h"
 #include <audioclient.h>
@@ -138,8 +138,7 @@ class WinAudioBridge final : public AudioPlatform {
         captureReady_ = false;
         captureError_.clear();
         hasMic_ = false;
-        speakerUnderruns_ = 0;
-        speakerOverruns_ = 0;
+        speaker_.reset();
         driverQueued_ = 0;
         driverUnderruns_ = 0;
         driverOverruns_ = 0;
@@ -171,15 +170,18 @@ class WinAudioBridge final : public AudioPlatform {
         std::lock_guard<std::mutex> l(mutex_);
         if (!captureError_.empty())
             return captureError_;
-        if (!driverActive_.load())
-            return status_;
-        const auto spkMs = static_cast<unsigned>((speaker_[0].available() * 1000) / 48000);
+
+        const auto spkMs = static_cast<unsigned>((speaker_.available() * 1000) / 48000);
         const auto micMs = static_cast<unsigned>((driverQueued_.load() * 1000) / AW_SAMPLE_RATE);
         return status_ + " (speaker ring: " + std::to_string(spkMs) + " ms, " +
-               std::to_string(speakerUnderruns_.load()) + " underruns, " +
-               std::to_string(speakerOverruns_.load()) + " overruns; mic driver: " + std::to_string(micMs) +
+               std::to_string(speaker_.empty.load()) + " empty ticks, " +
+               std::to_string(speaker_.partial.load()) + " partial ticks, " +
+               std::to_string(speaker_.trims.load()) + " trims, " +
+               std::to_string(speaker_.droppedFrames.load()) + " dropped frames, " +
+               std::to_string(speaker_.discontinuities.load()) + " WASAPI discontinuities)" +
+               (driverActive_.load() ? " (mic driver: " + std::to_string(micMs) +
                " ms queued, " + std::to_string(driverUnderruns_.load()) + " underruns, " +
-               std::to_string(driverOverruns_.load()) + " overruns)";
+               std::to_string(driverOverruns_.load()) + " overruns)" : "");
     }
     std::string route() const override {
         return "Your connected iPhone";
@@ -373,6 +375,8 @@ class WinAudioBridge final : public AudioPlatform {
                         healthy = false;
                         break;
                     }
+                    if (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY)
+                        ++speaker_.discontinuities;
                     if (count <= 8192 && channels > 0) {
                         for (UINT i = 0; i < count; ++i)
                             for (int ch = 0; ch < 2; ++ch)
@@ -384,17 +388,17 @@ class WinAudioBridge final : public AudioPlatform {
                                                             (bits / 8),
                                                  bits, floating);
                         if (std::abs(ratio - 1.0) < 0.0001) {
-                            speaker_[0].write(raw[0].data(), count);
-                            speaker_[1].write(raw[1].data(), count);
+                            speaker_.write(raw[0].data(), raw[1].data(), count);
                         } else {
                             const int out = std::min(16380, static_cast<int>(count / ratio));
                             for (int ch = 0; ch < 2; ++ch) {
                                 interpolate[ch].process(ratio, raw[ch].data(), converted[ch].data(), out,
                                                         static_cast<int>(count), 0);
-                                speaker_[ch].write(converted[ch].data(), out);
                             }
+                            speaker_.write(converted[0].data(), converted[1].data(), out);
                         }
-                    }
+                    } else
+                        speaker_.droppedFrames += count;
                     reader->ReleaseBuffer(count);
                     if (FAILED(reader->GetNextPacketSize(&frames))) {
                         healthy = false;
@@ -486,10 +490,6 @@ class WinAudioBridge final : public AudioPlatform {
         DriverQueue driverQueue;
         std::array<short, AW_BLOCK_SAMPLES> leftOut{};
         bool skipped = false;
-        bool speakerPrimed = false;
-        int emptySpeakerTicks = 0;
-        constexpr std::size_t kSpeakerTarget = 960; // 20 ms jitter cushion
-        constexpr std::size_t kSpeakerMax = 2400;   // 50 ms drift cap
         while (running_) {
             if (options_.feedMicrophone && driver == INVALID_HANDLE_VALUE && retry++ % 100 == 0) {
                 driver = CreateFileW(AW_DEVICE_PATH, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
@@ -507,43 +507,7 @@ class WinAudioBridge final : public AudioPlatform {
                                      : "Speaker mode works. Install the AudioWire audio driver to use your "
                                        "iPhone microphone.");
             }
-            l.fill(0.0f);
-            r.fill(0.0f);
-            const std::size_t avail = std::min(speaker_[0].available(), speaker_[1].available());
-            if (!speakerPrimed) {
-                if (avail >= kSpeakerTarget) {
-                    speakerPrimed = true;
-                    emptySpeakerTicks = 0;
-                }
-            }
-            if (speakerPrimed) {
-                if (avail > kSpeakerMax) {
-                    const std::size_t drop = avail - kSpeakerTarget;
-                    speaker_[0].discard(drop);
-                    speaker_[1].discard(drop);
-                    speakerOverruns_.fetch_add(1, std::memory_order_relaxed);
-                }
-                const std::size_t readyNow = std::min(speaker_[0].available(), speaker_[1].available());
-                if (readyNow >= 480) {
-                    speaker_[0].read(l.data(), 480);
-                    speaker_[1].read(r.data(), 480);
-                    emptySpeakerTicks = 0;
-                } else if (readyNow > 0) {
-                    speaker_[0].read(l.data(), readyNow);
-                    speaker_[1].read(r.data(), readyNow);
-                    const std::size_t fade = std::min<std::size_t>(readyNow, 16);
-                    for (std::size_t i = 0; i < fade; ++i) {
-                        const float gain = static_cast<float>(fade - 1 - i) / static_cast<float>(fade);
-                        l[readyNow - fade + i] *= gain;
-                        r[readyNow - fade + i] *= gain;
-                    }
-                    speakerUnderruns_.fetch_add(1, std::memory_order_relaxed);
-                    speakerPrimed = false;
-                    emptySpeakerTicks = 0;
-                } else if (++emptySpeakerTicks >= 3) {
-                    speakerPrimed = false;
-                }
-            }
+            speaker_.read(l.data(), r.data());
             callback_(input, output, 480);
             if (driver != INVALID_HANDLE_VALUE) {
                 AW_AUDIO_BLOCK block{};
@@ -628,10 +592,10 @@ class WinAudioBridge final : public AudioPlatform {
     AudioCallback callback_;
     std::atomic<bool> running_{false}, hasMic_{false}, captureReady_{false}, cableActive_{false},
         driverActive_{false};
-    std::atomic<std::uint64_t> speakerUnderruns_{0}, speakerOverruns_{0}, driverUnderruns_{0}, driverOverruns_{0};
+    std::atomic<std::uint64_t> driverUnderruns_{0}, driverOverruns_{0};
     std::atomic<std::uint32_t> driverQueued_{0};
     std::thread captureThread_, clockThread_;
-    AudioRing<48000> speaker_[2];
+    SpeakerCapture speaker_;
     mutable std::mutex mutex_;
     std::string captureError_;
     std::string status_ = "Checking Windows audio...";

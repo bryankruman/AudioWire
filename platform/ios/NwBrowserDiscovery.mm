@@ -143,10 +143,15 @@ std::unique_ptr<Discovery> makeDiscovery() {
     return std::make_unique<NwBrowserDiscovery>();
 }
 std::shared_ptr<void> prioritizeVoice(int socket, const std::string&, std::uint16_t) {
-    // This socket only ever carries AudioWire's sound, so the mark can stay for its lifetime.
+    // The UDP socket survives reconnects and live changes to the priority setting.
     const int voice = NET_SERVICE_TYPE_VO;
     if (setsockopt(socket, SOL_SOCKET, SO_NET_SERVICE_TYPE, &voice, sizeof(voice)) != 0)
         return {};
-    return std::make_shared<int>(voice);
+    return std::shared_ptr<void>(new int(socket), [](void* value) {
+        auto* fd = static_cast<int*>(value);
+        const int normal = NET_SERVICE_TYPE_BE;
+        setsockopt(*fd, SOL_SOCKET, SO_NET_SERVICE_TYPE, &normal, sizeof(normal));
+        delete fd;
+    });
 }
 } // namespace aw

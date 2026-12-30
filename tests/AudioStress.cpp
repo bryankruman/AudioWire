@@ -9,6 +9,7 @@
 // --check fails when a scenario has more trouble than it is allowed.
 // A trace is lines of "sent_ms,round_trip_ms" (-1 = lost), as scripts/measure-link.ps1 writes.
 #include "core/Transport.h"
+#include "core/AudioStats.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -48,11 +49,15 @@ struct Scenario {
     double phoneClockPpm = 0;
     // Extra lateness of the PC's 10 ms audio tick and of its network loop, in ms.
     std::function<double(double ms, Random&)> pcAudioLate, pcNetworkBusy;
+    bool changeSlice = false;
+    float amplitude = 0.3f;
 };
 struct Result {
     int gaps = 0, skips = 0, resizes = 0, finalBuffer = 0, maxBuffer = 0;
     double silentMs = 0, delayMs = 0;
-    std::uint64_t lost = 0;
+    std::uint64_t lost = 0, micStops = 0, interruptions = 0, over = 0, overAt80 = 0, micOver = 0;
+    int micSilentBlocks = 0, longestWait = 0;
+    float peak = 0, micPeak = 0;
 };
 // The tone is a sine on the left and a cosine on the right, so its loudness is
 // constant and its phase moves evenly: silence and skipped audio both stand out.
@@ -140,18 +145,21 @@ Result run(const Scenario& sc, double minutes, int bufferMs) {
     phone.start();
     Listener ear;
     Result result;
-    const int pf = sc.phoneFrames;
+    int pf = sc.phoneFrames;
+    PeakStats decoded, attenuated, micDecoded;
+    std::int64_t recorded = 0;
     std::vector<float> l(480), r(480), toPcAudio(480), mic(pf), outL(pf), outR(pf);
     const float *pcIn[] = {l.data(), r.data()}, *phoneIn[] = {mic.data()};
     float *pcOut[] = {toPcAudio.data()}, *phoneOut[] = {outL.data(), outR.data()};
     double pcDue = 0, pcAt = 0, phoneAt = 3.3, pcNetworkAt = 0, phoneNetworkAt = 0.5;
-    const double phonePeriod = pf / rate * 1000 / (1 + sc.phoneClockPpm / 1e6);
+
     std::int64_t played = 0;
     double toneTurns = 0;
     int buffer = phone.bufferMs();
     auto deliver = [&](std::deque<Packet>& queue, Transport& to) {
         while (!queue.empty() && queue.front().at <= now) {
-            to.receive(queue.front().data.data(), static_cast<int>(queue.front().data.size()));
+            to.receiveAt(queue.front().data.data(), static_cast<int>(queue.front().data.size()),
+                         static_cast<std::int64_t>(now));
             queue.pop_front();
         }
     };
@@ -162,17 +170,34 @@ Result run(const Scenario& sc, double minutes, int bufferMs) {
                 toneTurns += (lowHz + spanHz * static_cast<double>(played % 48000) / rate) / rate;
                 toneTurns -= std::floor(toneTurns);
                 const double p = 2 * pi * toneTurns;
-                l[i] = 0.3f * static_cast<float>(std::sin(p));
-                r[i] = 0.3f * static_cast<float>(std::cos(p));
+                l[i] = sc.amplitude * static_cast<float>(std::sin(p));
+                r[i] = sc.amplitude * static_cast<float>(std::cos(p));
             }
             pc.process(pcIn, pcOut, 480, oscTime(now));
+            if (now > 3000 && (sc.changeSlice || sc.amplitude > .3f)) {
+                micDecoded.observe(pcOut, 1, 480);
+                if (std::none_of(toPcAudio.begin(), toPcAudio.end(), [](float v) { return std::abs(v) > .05f; }))
+                    ++result.micSilentBlocks;
+            }
             pcDue += 10;
             pcAt = std::max(now + 0.01, pcDue + (sc.pcAudioLate ? sc.pcAudioLate(now, random) : 0));
         } else if (now == phoneAt) {
+            if (sc.changeSlice && now >= 10000)
+                pf = 480;
+            if (sc.changeSlice || sc.amplitude > .3f)
+                for (int i = 0; i < pf; ++i, ++recorded)
+                    mic[i] = sc.amplitude * static_cast<float>(std::sin(2 * pi * 440 * recorded / rate));
             phone.process(phoneIn, phoneOut, pf, oscTime(now));
             for (int i = 0; i < pf; ++i)
                 ear.hear(outL[i], outR[i], now + i / rate * 1000);
-            phoneAt += phonePeriod;
+            if (sc.amplitude > .3f && now > 3000) {
+                decoded.observe(phoneOut, 2, pf);
+                for (auto* channel : phoneOut)
+                    for (int i = 0; i < pf; ++i)
+                        channel[i] *= .8f;
+                attenuated.observe(phoneOut, 2, pf);
+            }
+            phoneAt += pf / rate * 1000 / (1 + sc.phoneClockPpm / 1e6);
         } else if (now == pcNetworkAt) {
             deliver(toPc, pc);
             pc.sendPending();
@@ -192,6 +217,14 @@ Result run(const Scenario& sc, double minutes, int bufferMs) {
     result.skips = ear.skips;
     result.silentMs = static_cast<double>(ear.silentSamples) / rate * 1000;
     result.lost = phone.lostBlocks();
+    result.micStops = pc.dropouts();
+    result.longestWait = phone.longestWaitMs();
+    result.interruptions = phone.longInterruptions();
+    result.peak = decoded.peak;
+    result.micPeak = micDecoded.peak;
+    result.over = decoded.aboveFullScale;
+    result.micOver = micDecoded.aboveFullScale;
+    result.overAt80 = attenuated.aboveFullScale;
     if (!ear.delays.empty()) {
         auto middle = ear.delays.begin() + static_cast<std::ptrdiff_t>(ear.delays.size() / 2);
         std::nth_element(ear.delays.begin(), middle, ear.delays.end());
@@ -328,6 +361,8 @@ int main(int argc, char** argv) {
         {"network: 60 ms stall every 60 s", 2, stalls(60000, 60)},
         // Once in a run: an app that never settles again shows up here.
         {"network: a single 60 ms stall", 1, stalls(3600000, 60, 60000)},
+        {"network: 120 ms stall every 60 s", 2, stalls(60000, 120)},
+        {"network: single 1030 ms stall", 1, stalls(3600000, 1030)},
         {"network: 140 ms stall every 10 s", 6, stalls(10000, 140)},
         {"network: 250 ms stall every 60 s", 5, stalls(60000, 250)},
         {"network: phone Wi-Fi scan every 60 s", 3, scans(60000)},
@@ -336,6 +371,8 @@ int main(int argc, char** argv) {
         {"network: 2% loss, 25 ms away", 20, distant(2)},
         {"clocks: phone 100 ppm fast", 0, clean, 480, 100},
         {"clocks: phone 100 ppm slow", 0, clean, 480, -100},
+        {"phone: change from 512 to 480", 0, clean, 512, 0, {}, {}, true},
+        {"levels: full scale", 0, clean, 480, 0, {}, {}, false, 1.f},
         {"phone: 512-sample callbacks", 0, clean, 512},
         {"phone: 1024-sample callbacks", 0, clean, 1024},
         {"PC: audio tick up to 5 ms late", 0, clean, 480, 0,
@@ -380,7 +417,20 @@ int main(int argc, char** argv) {
     int failures = 0;
     for (auto& [scenario, job] : jobs) {
         const auto r = job.get();
-        const bool failed = check && r.gaps + r.skips > scenario->allowed;
+        bool failed = check && r.gaps + r.skips > scenario->allowed;
+        if (scenario->changeSlice) {
+            std::printf("  microphone: %llu stops, %d silent 10 ms blocks after startup\n",
+                        static_cast<unsigned long long>(r.micStops), r.micSilentBlocks);
+            failed |= check && (r.micStops || r.micSilentBlocks);
+        }
+        if (scenario->amplitude > .3f) {
+            std::printf("  peaks: mic %.3f (%llu over), speaker %.3f (%llu over, %llu at 80%%)\n",
+                        r.micPeak, static_cast<unsigned long long>(r.micOver), r.peak,
+                        static_cast<unsigned long long>(r.over), static_cast<unsigned long long>(r.overAt80));
+            failed |= check && minutes > .1 && (r.peak < .9f || r.micPeak < .9f || r.overAt80 != 0);
+        }
+        if (scenario->name == "network: single 1030 ms stall" && minutes > .12)
+            failed |= check && (r.longestWait < 1000 || !r.interruptions);
         std::printf("%-40s %6d %6d %9.0f %8llu %8d %6d %6d %6.0f%s\n", scenario->name.c_str(), r.gaps, r.skips, r.silentMs,
                     static_cast<unsigned long long>(r.lost), r.resizes, r.maxBuffer, r.finalBuffer,
                     r.delayMs, failed ? "  FAIL" : "");

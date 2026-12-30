@@ -23,6 +23,7 @@ class VoiceProcessingAudioIODevice final : public AudioPlatform {
         stop();
         needsRestart_ = false;
         inputErrors_ = 0;
+        missing_ = discarded_ = overflow_ = 0;
         micRing_.discard(micRing_.available());
         options_ = options;
         callback_ = std::move(callback);
@@ -217,7 +218,10 @@ class VoiceProcessingAudioIODevice final : public AudioPlatform {
         return level < 0 ? -1 : level * 100;
     }
     std::string status() const override {
-        return hasMic_ ? "iPhone speaker and microphone ready"
+        return hasMic_ ? "iPhone microphone: " + std::to_string(inputErrors_.load()) + " input errors, " +
+                             std::to_string(missing_.load()) + " missing frames, " +
+                             std::to_string(discarded_.load()) + " discarded frames, " +
+                             std::to_string(overflow_.load()) + " overflow frames"
                        : "Speaker mode ready. Enable microphone access in iPhone Settings for calls.";
     }
     std::string route() const override {
@@ -243,7 +247,7 @@ class VoiceProcessingAudioIODevice final : public AudioPlatform {
         mic.mNumberBuffers = 1;
         mic.mBuffers[0] = {1, frames * static_cast<UInt32>(sizeof(float)), self->inputScratch_.data()};
         if (AudioUnitRender(self->unit_, flags, time, 1, frames, &mic) == noErr)
-            self->micRing_.write(self->inputScratch_.data(), frames);
+            self->overflow_ += frames - self->micRing_.write(self->inputScratch_.data(), frames);
         else
             self->inputErrors_.fetch_add(1, std::memory_order_relaxed);
         return noErr;
@@ -260,9 +264,11 @@ class VoiceProcessingAudioIODevice final : public AudioPlatform {
         if (self->hasMic_) {
             const auto avail = self->micRing_.available();
             const auto limit = static_cast<std::size_t>(frames) * 3;
-            if (avail > limit)
+            if (avail > limit) {
+                self->discarded_ += avail - frames;
                 self->micRing_.discard(avail - frames);
-            self->micRing_.read(self->mic_.data(), frames);
+            }
+            self->missing_ += frames - self->micRing_.read(self->mic_.data(), frames);
         }
         const float* input[] = {self->mic_.data()};
         float* output[] = {self->left_.data(), self->right_.data()};
@@ -287,7 +293,7 @@ class VoiceProcessingAudioIODevice final : public AudioPlatform {
     std::array<float, 4096> inputScratch_{}, mic_{}, left_{}, right_{};
     std::atomic<bool> running_{false}, interrupted_{false}, needsRestart_{false};
     std::atomic<int> maxFrames_{480};
-    std::atomic<std::uint64_t> inputErrors_{0};
+    std::atomic<std::uint64_t> inputErrors_{0}, missing_{0}, discarded_{0}, overflow_{0};
     bool hasMic_ = false;
     double rate_ = 48000;
     mutable std::mutex mutex_;

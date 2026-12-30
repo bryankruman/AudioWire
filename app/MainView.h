@@ -49,6 +49,7 @@ class MainView : public juce::Component, private juce::Timer {
     void layoutCode(const Snapshot&);
     void layoutAddress(const Snapshot&);
     void layoutSettings(const Snapshot&);
+    void layoutDiagnostics(const Snapshot&);
     void layoutNotice(const Snapshot&);
     void text(const juce::String&, float size, ui::Weight, Tone, juce::Justification = juce::Justification::topLeft,
               int gapAfter = 8);
@@ -113,11 +114,13 @@ class MainView : public juce::Component, private juce::Timer {
     // Settings.
     juce::TextEditor name_;
     std::vector<std::unique_ptr<ui::Row>> quality_;
-    ui::Row autoConnect_, background_, aec_, mix_, force44100_, autostart_, notifications_, autoRevert_, permission_,
+    ui::Row autoConnect_, background_, aec_, mix_, force44100_, autostart_, notifications_, autoRevert_, priority_, permission_,
         source_;
     juce::ComboBox capture_;
     juce::Slider reserve_;
-    ui::Action copy_{"Copy diagnostics", ui::Action::Style::secondary};
+    ui::Action copy_{"Copy diagnostics", ui::Action::Style::secondary},
+        send_{"Send diagnostics", ui::Action::Style::secondary},
+        copyBoth_{"Copy both reports", ui::Action::Style::secondary};
     ui::Text *countdownText_ = nullptr, *reserveText_ = nullptr, *statsText_ = nullptr, *routeText_ = nullptr;
 
     Device chosen_;

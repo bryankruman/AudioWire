@@ -10,7 +10,7 @@ Store screenshots and a demo video must come from the validated device build. Do
 
 ## Privacy behavior to review against the final binary
 
-AudioWire's own source has no analytics, ads, accounts or public connection relay. PC and phone audio travels through the encrypted paired connection. Local discovery advertises a device identity, display name and listening ports. Settings retain names, identities, addresses and preferences on the device; pairing keys use DPAPI/Keychain. Forget removes the saved key and device record. Diagnostics contain connection state and aggregate audio statistics.
+AudioWire's own source has no analytics, ads, accounts or public connection relay. PC and phone audio travels through the encrypted paired connection. Local discovery advertises a device identity, display name and listening ports. Settings retain names, identities, addresses and preferences on the device; pairing keys use DPAPI/Keychain. Forget removes the saved key and device record. Diagnostics include the audio route name, settings, connection state and aggregate audio statistics. When the user taps **Send diagnostics**, the phone sends one snapshot to the paired PC over the encrypted connection. The PC holds the latest pair of snapshots in memory for **Copy both reports**. The report excludes recordings, codes and stored keys.
 
 The native iOS build needs its final privacy manifest, required-reason API audit (including the pinned JUCE implementation), privacy policy URL, local-network/microphone descriptions, background-audio review notes and the App Store privacy declarations. Select declarations from the audited final binary and actual data handling, not from this description alone.
 

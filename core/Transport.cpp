@@ -4,13 +4,20 @@
 #include <algorithm>
 #include <aoo/aoo_opus.h>
 #include <aoo/aoo_pcm.h>
+#include <chrono>
 #include <cmath>
+#include <limits>
 #include <mutex>
 #include <stdexcept>
 namespace aw {
 Transport::Transport(Role r, Quality q, double rate, int frames, std::function<void(const char*, int)> send)
     : role_(r), channels_(r == Role::pc ? 2 : 1), rate_(static_cast<int>(rate)),
-      maxFrames_(std::clamp(frames, 1, 4096)), send_(std::move(send)) {
+      maxFrames_(std::clamp(r == Role::phone ? rate_ / 100 : frames, 1, 4096)), send_(std::move(send)) {
+    if (role_ == Role::phone) {
+        microphone_.resize(maxFrames_);
+        left_.resize(maxFrames_);
+        right_.resize(maxFrames_);
+    }
     static std::once_flag init;
     std::call_once(init, [] { aoo_initialize(); });
     source_.reset(aoo::isource::create(1));
@@ -89,14 +96,47 @@ void Transport::process(const float* const* in, float* const* out, int n, std::u
     const int outChannels = role_ == Role::pc ? 1 : 2;
     for (int ch = 0; ch < outChannels; ++ch)
         std::fill_n(out[ch], n, 0.0f);
-    int offset = 0;
-    while (offset < n) {
-        const int chunk = std::min(n - offset, maxFrames_);
-        const float* inPtr[2] = {in[0] + offset, channels_ > 1 ? in[1] + offset : in[0] + offset};
-        float* outPtr[2] = {out[0] + offset, outChannels > 1 ? out[1] + offset : nullptr};
-        source_->process(inPtr, chunk, t);
-        sink_->process(outPtr, chunk, t);
-        offset += chunk;
+    // AOO estimates clock drift assuming each call advances by exactly its setup block size.
+    // iOS can change slice length without changing sample rate. Feed and drain separate
+    // 10 ms blocks, timestamping their first sample even when a slice straddles a boundary.
+    const auto at = [=](int offset) {
+        return t + static_cast<std::uint64_t>(static_cast<std::int64_t>(offset) * 4294967296LL / rate_);
+    };
+    if (role_ == Role::phone) {
+        for (int i = 0; i < n;) {
+            const int count = std::min(n - i, maxFrames_ - captured_);
+            std::copy_n(in[0] + i, count, microphone_.data() + captured_);
+            captured_ += count;
+            i += count;
+            if (captured_ == maxFrames_) {
+                const float* input[] = {microphone_.data()};
+                source_->process(input, maxFrames_, at(i - maxFrames_));
+                captured_ = 0;
+            }
+        }
+        for (int i = 0; i < n;) {
+            if (!remaining_) {
+                float* output[] = {left_.data(), right_.data()};
+                if (!sink_->process(output, maxFrames_, at(i))) {
+                    std::fill(left_.begin(), left_.end(), 0.f);
+                    std::fill(right_.begin(), right_.end(), 0.f);
+                }
+                remaining_ = maxFrames_;
+            }
+            const int count = std::min(n - i, remaining_);
+            std::copy_n(left_.data() + maxFrames_ - remaining_, count, out[0] + i);
+            std::copy_n(right_.data() + maxFrames_ - remaining_, count, out[1] + i);
+            remaining_ -= count;
+            i += count;
+        }
+    } else {
+        for (int i = 0; i < n; i += maxFrames_) {
+            const int count = std::min(n - i, maxFrames_);
+            const float* input[] = {in[0] + i, in[1] + i};
+            float* output[] = {out[0] + i};
+            source_->process(input, count, at(i));
+            sink_->process(output, count, at(i));
+        }
     }
     float peak = 0;
     for (int ch = 0; ch < outChannels; ++ch)
@@ -111,6 +151,10 @@ int32_t Transport::reply(void* user, const char* data, int32_t n) {
     return n;
 }
 void Transport::receive(const char* data, int n) {
+    using namespace std::chrono;
+    receiveAt(data, n, duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
+}
+void Transport::receiveAt(const char* data, int n, std::int64_t arrivalMs) {
     if (!data || n <= 0)
         return;
     int type = 0, id = 0;
@@ -119,7 +163,7 @@ void Transport::receive(const char* data, int n) {
     if (type == AOO_TYPE_SOURCE)
         source_->handle_message(data, n, this, reply);
     else {
-        noteArrival();
+        noteArrival(arrivalMs);
         sink_->handle_message(data, n, this, reply);
     }
 }
@@ -147,27 +191,33 @@ void Transport::sendPending() {
     sink_->handle_events(events, this);
     adaptBuffer();
 }
-void Transport::noteArrival() {
+void Transport::noteArrival(std::int64_t arrivalMs) {
     // Sleeping or scanning Wi-Fi holds packets back and then delivers them together.
     // Playback only survives if the buffer holds more than the longest such wait.
     constexpr int interruption = 1000, most = 200;
     const auto now = playedMs();
-    const auto wait = lastArrival_ < 0 ? 0 : now - lastArrival_;
-    lastArrival_ = now;
+    const auto wait = lastArrival_ < 0 ? 0 : std::clamp<std::int64_t>(
+        arrivalMs - lastArrival_, 0, std::numeric_limits<int>::max());
+    lastArrival_ = arrivalMs;
     if (dry_ == Dry::waiting) {
         // Either nothing arrived for a while, or audio kept coming but one block was missing.
         dry_ = wait > 30 ? Dry::stalled : Dry::missing;
         resumedAt_ = now;
     }
-    if (wait > interruption)
-        return;
     longestWait_ = std::max(longestWait_.load(), static_cast<int>(wait));
+    if (wait > interruption) {
+        ++interruptions_;
+        return;
+    }
     const int needed = (static_cast<int>(wait) + 19) / 10 * 10;
     if (needed > most)
         return; // No reasonable buffer would have hidden this one.
     if (needed > comfortable) {
         // A delay this long is only worth it for a network that keeps doing it.
-        if (++longWaits_ < 3)
+        // A periodic scan can land on opposite sides of a minute boundary.
+        const bool recurring = previousLongWait_ >= 0 && arrivalMs - previousLongWait_ <= 90000;
+        previousLongWait_ = arrivalMs;
+        if (!recurring)
             return;
     }
     neededNow_ = std::max(neededNow_, needed);
@@ -177,7 +227,6 @@ void Transport::adaptBuffer() {
     const auto now = playedMs();
     if (now - minuteStart_ > minute) {
         minuteStart_ = now;
-        longWaits_ = 0;
         lostThisMinute_ = 0;
     }
     if (now - periodStart_ > period) { // Forget what has not happened for five to ten minutes.

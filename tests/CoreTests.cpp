@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-#include "core/AudioRing.h"
+#include "core/AudioStats.h"
 #include "core/Control.h"
 #include "core/Pairing.h"
 #include "core/Probe.h"
@@ -132,6 +132,17 @@ void controlTests() {
         auto d = decodeControl(encodeControl(c));
         check(d && d->kind == c.kind && d->value == c.value && d->text == c.text, "control round trip");
     }
+    Control report{ControlKind::diagnostics, 42, std::string(maxDiagnosticsBytes, 'a')};
+    auto encoded = encodeControl(report);
+    const auto decoded = decodeControl(encoded);
+    check(decoded && decoded->text == report.text && decoded->value == 42, "large diagnostic report");
+    encoded.push_back(0);
+    check(!decodeControl(encoded), "oversize diagnostic report");
+    report.text += 'a';
+    rejects([&] { encodeControl(report); }, "diagnostics limit");
+    rejects([] { encodeControl({ControlKind::diagnosticsAck, 1, "unexpected"}); }, "receipt has no text");
+    rejects([] { encodeControl({ControlKind::diagnostics, 0, "test"}); }, "invalid report ID");
+    rejects([] { encodeControl({ControlKind::rename, 0, std::string(129, 'a')}); }, "short control limit");
     rejects([] { encodeControl({ControlKind::volume, 2, {}}); }, "volume bounds");
     rejects([] { encodeControl({ControlKind::mode, 0.5, {}}); }, "mode integer");
     rejects([] { encodeControl({ControlKind::volume, NAN, {}}); }, "NaN rejected");
@@ -142,6 +153,39 @@ void controlTests() {
     b.push_back(0);
     check(!decodeControl(b), "trailing control bytes");
     check(!decodeControl({}), "empty control");
+}
+void captureTests() {
+    auto capture = std::make_unique<SpeakerCapture>();
+    std::array<float, 3000> samples{};
+    samples.fill(0.3f);
+    std::array<float, 480> left{}, right{};
+    auto read = [&] { capture->read(left.data(), right.data()); };
+    auto write = [&](int n) { capture->write(samples.data(), samples.data(), n); };
+    read();
+    check(!capture->empty, "ignore startup silence");
+    write(960);
+    read();
+    read();
+    check(left.back() == 0.3f && right.back() == 0.3f, "capture stereo");
+    read();
+    check(capture->empty == 1 && left.front() == 0 && right.back() == 0, "count fully empty tick");
+    write(120);
+    read();
+    check(capture->partial == 1 && left.front() > 0 && left[119] == 0 && left[120] == 0, "partial fade");
+    write(3000);
+    read();
+    check(capture->trims == 1 && capture->droppedFrames == 2040, "capture drift trim");
+    capture->reset();
+    for (int i = 0; i < 17; ++i)
+        write(3000);
+    check(capture->droppedFrames == 3000 && capture->available() == 48000, "capture overflow");
+    PeakStats peak;
+    float a[] = {0, 1, -1.01f}, b[] = {1.25f, -1, .2f};
+    const float* stereo[] = {a, b};
+    peak.observe(stereo, 2, 3);
+    check(peak.peak == 1.25f && peak.aboveFullScale == 2, "count signed overshoots on both channels");
+    peak.reset();
+    check(peak.peak == 0 && peak.aboveFullScale == 0, "session peak reset");
 }
 void ringTests() {
     AudioRing<8> ring;
@@ -305,6 +349,7 @@ int main() {
         sessionTests();
         controlTests();
         ringTests();
+        captureTests();
         audioTests();
         audioTests(44100);
         std::cout

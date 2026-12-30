@@ -5,6 +5,10 @@
 #include <iphlpapi.h>
 #endif
 #include "Runtime.h"
+#ifdef __APPLE__
+#include <pthread.h>
+#include <pthread/qos.h>
+#endif
 #include <algorithm>
 #include <cmath>
 #include <iostream>
@@ -129,7 +133,7 @@ std::string lanAddress() {
     return fallback;
 }
 Runtime::Runtime(Role r, Settings s, bool persist)
-    : juce::Thread("AudioWire network"), role_(r), persist_(persist), settings_(std::move(s)) {
+    : role_(r), persist_(persist), settings_(std::move(s)) {
     initializeCrypto();
     keys_ = persist_ ? makeKeyStore() : std::make_unique<MemoryKeyStore>();
     discovery_ = makeDiscovery();
@@ -137,11 +141,12 @@ Runtime::Runtime(Role r, Settings s, bool persist)
     quality_ = static_cast<int>(settings_.quality);
 }
 Runtime::~Runtime() {
+    stopping_ = true;
+    notify();
+    if (network_.joinable())
+        network_.join();
     discovery_->stop();
     finder_.reset();
-    signalThreadShouldExit();
-    notify();
-    stopThread(-1);
     realtime_ = nullptr;
 }
 void Runtime::start() {
@@ -179,7 +184,7 @@ void Runtime::start() {
             finder_->start(std::move(hosts));
         }
     }
-    startThread();
+    network_ = std::thread([this] { run(); });
     if (role_ == Role::phone && settings_.autoConnect && !settings_.paired.empty())
         connect(settings_.paired.front(), "");
 }
@@ -306,6 +311,11 @@ void Runtime::forget(const std::string& id) {
             teardown(false);
         keys_->erase(id);
         std::lock_guard<std::mutex> l(mutex_);
+        if (remoteReportOwner_ == id) {
+            receivedDiagnostics_.clear();
+            remoteReportOwner_.clear();
+            snapshot_.receivedAt.clear();
+        }
         auto& list = settings_.paired;
         list.erase(std::remove_if(list.begin(), list.end(), [&](auto& d) { return d.id == id; }), list.end());
         if (persist_)
@@ -326,11 +336,14 @@ void Runtime::setControl(Control c) {
 void Runtime::updateSettings(const Settings& s) {
     std::lock_guard<std::mutex> lock(mutex_);
     const bool renamed = settings_.name != s.name;
+    const bool changePriority = settings_.voicePriority != s.voicePriority;
     settings_ = s;
     settings_.audio.mode = s.mode;
     if (persist_)
         settings_.save();
-    commands_.push_back([this, s, renamed] {
+    commands_.push_back([this, s, renamed, changePriority] {
+        if (changePriority && control_)
+            applyPriority(s.voicePriority);
         if (renamed && persist_ && role_ == Role::pc)
             discovery_->advertise({s.id, s.name, "", tcpPort_}, udpPort_);
         if (!s.autoConnect && session_.state() == State::reconnecting)
@@ -404,7 +417,7 @@ void Runtime::exactRead(juce::StreamingSocket& socket, void* target, int length)
     int done = 0;
     auto deadline = juce::Time::getMillisecondCounterHiRes() + 3000;
     while (done < length) {
-        if (threadShouldExit() || juce::Time::getMillisecondCounterHiRes() > deadline)
+        if (stopping_.load() || juce::Time::getMillisecondCounterHiRes() > deadline)
             throw std::runtime_error("The connection timed out. Check that both devices are on your home network.");
         int ready = socket.waitUntilReady(true, 50);
         if (ready < 0)
@@ -439,7 +452,7 @@ void Runtime::writeFrame(juce::StreamingSocket& socket, const Bytes& b) {
     size_t done = 0;
     auto deadline = juce::Time::getMillisecondCounterHiRes() + 3000;
     while (done < frame.size()) {
-        if (threadShouldExit() || juce::Time::getMillisecondCounterHiRes() > deadline)
+        if (stopping_.load() || juce::Time::getMillisecondCounterHiRes() > deadline)
             throw std::runtime_error("Connection timed out");
         if (socket.waitUntilReady(false, 50) <= 0)
             continue;
@@ -547,7 +560,8 @@ void Runtime::serverHandshake(std::unique_ptr<juce::StreamingSocket> socket) {
     if (pairing)
         keys_->put(id, pairKey);
     remember(peer);
-    sendJson(*socket, object({{"ready", true}, {"udp", udpPort_}, {"mic", micAvailable_.load()}}));
+    sendJson(*socket, object({{"ready", true}, {"udp", udpPort_}, {"mic", micAvailable_.load()},
+                              {"diagnostics", true}}));
     establish(std::move(socket), peer, remoteUdp, deriveSessionKeys(pairKey, pcNonce, phoneNonce, Role::pc));
     sodium_memzero(pairKey.data(), 32);
     {
@@ -617,6 +631,13 @@ void Runtime::clientHandshake(const Device& pc, const std::string& code) {
     establish(std::move(socket), peer, port(ready, "udp"),
               deriveSessionKeys(pairKey, pcNonce, phoneNonce, Role::phone));
     sodium_memzero(pairKey.data(), 32);
+    std::lock_guard<std::mutex> lock(mutex_);
+    snapshot_.canSendDiagnostics = static_cast<bool>(ready["diagnostics"]);
+}
+void Runtime::applyPriority(bool enabled) {
+    voicePriority_.reset();
+    if (enabled)
+        voicePriority_ = prioritizeVoice(udp_->getRawSocketHandle(), remote_.host, remotePort_);
 }
 void Runtime::establish(std::unique_ptr<juce::StreamingSocket> socket, const Device& d, uint16_t p,
                         SessionKeys k) {
@@ -635,10 +656,21 @@ void Runtime::establish(std::unique_ptr<juce::StreamingSocket> socket, const Dev
         role_, static_cast<Quality>(quality_.load()), rate_, frames_, [this](const char* data, int n) {
             auto b = audioSecure_->seal(PacketKind::audio, reinterpret_cast<const uint8_t*>(data),
                                         static_cast<size_t>(n));
-            udp_->write(str(remote_.host), remotePort_, b.data(), static_cast<int>(b.size()));
+            const auto size = static_cast<int>(b.size());
+            if (udp_->write(str(remote_.host), remotePort_, b.data(), size) != size)
+                ++sendFailures_;
         });
     transport_->setBufferMs(settings().bufferMs);
-    voicePriority_ = prioritizeVoice(udp_->getRawSocketHandle(), remote_.host, remotePort_);
+    applyPriority(settings().voicePriority);
+    packets_ = rejected_ = sendFailures_ = 0;
+    actualFrames_ = frameChanges_ = maxCallbackDelayMs_ = 0;
+    lastCallbackUs_ = 0;
+    lastNetworkLoop_ = 0;
+    longestNetworkLoopMs_ = 0;
+    slowNetworkLoops_ = 0;
+    sentLevels_.reset();
+    decodedLevels_.reset();
+    outputLevels_.reset();
     transport_->start();
     gateFrames_ = static_cast<int>(rate_.load() / 2);
     realtime_.store(transport_.get());
@@ -647,6 +679,12 @@ void Runtime::establish(std::unique_ptr<juce::StreamingSocket> socket, const Dev
         std::lock_guard<std::mutex> l(mutex_);
         snapshot_.error.clear();
         snapshot_.peer = d.name;
+        snapshot_.reportStatus.clear();
+        if (remoteReportOwner_ != d.id) {
+            snapshot_.receivedAt.clear();
+            receivedDiagnostics_.clear();
+            remoteReportOwner_.clear();
+        }
     }
     lastPing_ = 0;
     // The phone owns the initial mode and microphone privacy state. After setup, either UI can change
@@ -669,6 +707,19 @@ void Runtime::teardown(bool retry) {
     audioSecure_.reset();
     controlSecure_.reset();
     control_.reset();
+    incoming_.clear();
+    incomingSize_ = 4;
+    outgoing_.clear();
+    outgoingOffset_ = 0;
+    readDeadline_ = writeDeadline_ = reportDeadline_ = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ++connection_;
+        snapshot_.canSendDiagnostics = false;
+        if (snapshot_.sendingDiagnostics)
+            snapshot_.reportStatus = "Disconnected before the PC confirmed receipt.";
+        snapshot_.sendingDiagnostics = false;
+    }
     if (retry && (role_ == Role::pc || settings().autoConnect))
         session_.lost(Session::Clock::now());
     else
@@ -678,25 +729,144 @@ void Runtime::teardown(bool retry) {
 }
 void Runtime::sendControl(const Control& c) {
     auto b = encodeControl(c);
-    writeFrame(*control_, controlSecure_->seal(PacketKind::control, b.data(), b.size()));
+    auto frame = controlSecure_->seal(PacketKind::control, b.data(), b.size());
+    if (frame.size() > 8192 || outgoing_.size() + frame.size() + 4 > 65536)
+        throw std::runtime_error("Control queue full");
+    if (outgoing_.empty())
+        writeDeadline_ = juce::Time::getMillisecondCounterHiRes() + 3000;
+    for (int shift = 24; shift >= 0; shift -= 8)
+        outgoing_.push_back(static_cast<uint8_t>(frame.size() >> shift));
+    outgoing_.insert(outgoing_.end(), frame.begin(), frame.end());
+    flushControl();
+}
+void Runtime::flushControl() {
+    if (outgoing_.empty())
+        return;
+    if (juce::Time::getMillisecondCounterHiRes() >= writeDeadline_)
+        throw std::runtime_error("Control write timeout");
+    if (control_->waitUntilReady(false, 0) <= 0)
+        return;
+    auto n = control_->write(outgoing_.data() + outgoingOffset_,
+                             static_cast<int>(outgoing_.size() - outgoingOffset_));
+    if (n <= 0)
+        throw std::runtime_error("Control connection closed");
+    outgoingOffset_ += n;
+    if (outgoingOffset_ == outgoing_.size()) {
+        outgoing_.clear();
+        outgoingOffset_ = 0;
+    }
+}
+// After pairing, never wait for the rest of a TCP frame on the UDP audio thread.
+void Runtime::pumpControl() {
+    flushControl();
+    const auto now = juce::Time::getMillisecondCounterHiRes();
+    if (!incoming_.empty() && now >= readDeadline_)
+        throw std::runtime_error("Control read timeout");
+    for (int part = 0; part < 2 && control_->waitUntilReady(true, 0) > 0; ++part) {
+        if (incoming_.empty())
+            readDeadline_ = now + 3000;
+        const auto offset = incoming_.size();
+        incoming_.resize(incomingSize_);
+        const int n = control_->read(incoming_.data() + offset, static_cast<int>(incomingSize_ - offset), false);
+        if (n <= 0)
+            throw std::runtime_error("Control connection closed");
+        incoming_.resize(offset + n);
+        if (incoming_.size() != incomingSize_)
+            return;
+        if (incomingSize_ == 4) {
+            uint32_t length = 0;
+            for (auto byte : incoming_)
+                length = (length << 8) | byte;
+            if (!length || length > 8192)
+                throw std::runtime_error("Invalid control length");
+            incomingSize_ += length;
+            continue;
+        }
+        auto packet = controlSecure_->open(incoming_.data() + 4, incomingSize_ - 4);
+        incoming_.clear();
+        incomingSize_ = 4;
+        if (!packet || packet->kind != PacketKind::control)
+            throw std::runtime_error("Connection verification failed");
+        auto message = decodeControl(packet->body);
+        if (!message)
+            throw std::runtime_error("Invalid connection message");
+        session_.received(Session::Clock::now());
+        handleControl(*message);
+        return;
+    }
+}
+void Runtime::sendDiagnostics() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (role_ != Role::phone || snapshot_.state != State::connected ||
+        !snapshot_.canSendDiagnostics || snapshot_.sendingDiagnostics)
+        return;
+    snapshot_.sendingDiagnostics = true;
+    snapshot_.reportStatus = "Waiting for the PC to confirm receipt…";
+    commands_.push_back([this, connection = connection_] {
+        if (!control_ || connection != connection_)
+            return;
+        const auto report = diagnostics();
+        if (report.size() > maxDiagnosticsBytes || disconnectRequested_) {
+            finishReport("Unable to send. Copy diagnostics instead.");
+            return;
+        }
+        if (!++reportId_)
+            ++reportId_;
+        reportDeadline_ = juce::Time::getMillisecondCounterHiRes() + 5000;
+        sendControl({ControlKind::diagnostics, static_cast<double>(reportId_), report});
+    });
+    notify();
+}
+void Runtime::finishReport(const std::string& status) {
+    reportDeadline_ = 0;
+    std::lock_guard<std::mutex> lock(mutex_);
+    snapshot_.reportStatus = status;
+    snapshot_.sendingDiagnostics = false;
+}
+std::string Runtime::receivedDiagnostics() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return receivedDiagnostics_;
 }
 void Runtime::handleControl(const Control& c) {
     switch (c.kind) {
+    case ControlKind::diagnostics: {
+        if (role_ != Role::pc ||
+            !juce::CharPointer_UTF8::isValidString(c.text.data(), static_cast<int>(c.text.size())))
+            break;
+        const auto time = juce::Time::getCurrentTime().toISO8601(true).toStdString();
+        const auto local = diagnostics();
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            receivedDiagnostics_ = "Received " + time + "\n\nWindows at receipt\n" + local +
+                                   "\niPhone at send\n" + c.text;
+            remoteReportOwner_ = remote_.id;
+            snapshot_.receivedAt = time;
+        }
+        sendControl({ControlKind::diagnosticsAck, c.value, {}});
+        break;
+    }
+    case ControlKind::diagnosticsAck:
+        if (role_ == Role::phone && reportDeadline_ && c.value == reportId_)
+            finishReport("Received by the PC. Choose Copy both reports in Settings there.");
+        break;
     case ControlKind::mute:
         mute_ = c.value != 0;
         break;
     case ControlKind::volume:
         volume_ = static_cast<float>(c.value);
         break;
-    case ControlKind::mode:
+    case ControlKind::mode: {
+        const int previous = mode_.load();
         mode_ = static_cast<int>(c.value);
         if (role_ == Role::pc && !micAvailable_ && records(static_cast<Mode>(mode_.load()))) {
             mode_ = static_cast<int>(Mode::speaker);
             if (control_)
                 sendControl({ControlKind::mode, 1, {}});
         }
-        gateFrames_ = static_cast<int>(rate_.load() / 2);
+        if (previous != mode_.load())
+            gateMicrophone();
         break;
+    }
     case ControlKind::quality:
         quality_ = static_cast<int>(c.value);
         if (transport_)
@@ -752,6 +922,10 @@ void Runtime::publish() {
     snapshot_.state = session_.state();
     snapshot_.latencyMs = latencyMs_;
     snapshot_.packets = packets_;
+    snapshot_.sendFailures = sendFailures_;
+    snapshot_.longestNetworkLoopMs = longestNetworkLoopMs_;
+    snapshot_.slowNetworkLoops = slowNetworkLoops_;
+    snapshot_.longInterruptions = transport_ ? transport_->longInterruptions() : 0;
     snapshot_.rejected = rejected_;
     snapshot_.lost = transport_ ? transport_->lostBlocks() : 0;
     snapshot_.bufferMs = transport_ ? transport_->bufferMs() : 40;
@@ -761,8 +935,24 @@ void Runtime::publish() {
     snapshot_.longestWaitMs = transport_ ? transport_->longestWaitMs() : 0;
 }
 void Runtime::run() {
+#ifdef __APPLE__
+    // JUCE 6 sets an explicit scheduling policy that prevents assigning Apple QoS.
+    // Use a native thread so the OS can schedule audio packet work promptly.
+    pthread_setname_np("AudioWire network");
+    networkQoS_ = pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0) == 0;
+#endif
     std::array<uint8_t, 65536> receiveBuffer{};
-    while (!threadShouldExit()) {
+    while (!stopping_.load()) {
+        if (control_) {
+            const double now = juce::Time::getMillisecondCounterHiRes();
+            if (lastNetworkLoop_) {
+                const auto gap = static_cast<int>(now - lastNetworkLoop_);
+                longestNetworkLoopMs_ = std::max(gap, longestNetworkLoopMs_);
+                if (gap >= 20)
+                    ++slowNetworkLoops_;
+            }
+            lastNetworkLoop_ = now;
+        }
         std::deque<std::function<void()>> jobs;
         {
             std::lock_guard<std::mutex> l(mutex_);
@@ -788,17 +978,10 @@ void Runtime::run() {
                 }
         }
         try {
-            if (control_ && control_->waitUntilReady(true, 0) > 0) {
-                auto b = readFrame(*control_);
-                auto p = controlSecure_->open(b.data(), b.size());
-                if (!p || p->kind != PacketKind::control)
-                    throw std::runtime_error("Connection verification failed");
-                auto c = decodeControl(p->body);
-                if (!c)
-                    throw std::runtime_error("Invalid connection message");
-                session_.received(Session::Clock::now());
-                handleControl(*c);
-            }
+            if (control_)
+                pumpControl();
+            if (reportDeadline_ && juce::Time::getMillisecondCounterHiRes() >= reportDeadline_)
+                finishReport("No confirmation from the PC. Try sending again.");
             int drained = 0;
             while (udp_->waitUntilReady(true, 0) > 0 && drained++ < 128) {
                 juce::String host;
@@ -847,7 +1030,7 @@ void Runtime::run() {
             }
         }
         publish();
-        wait(session_.state() == State::connected ? 1 : 5);
+        wake_.wait(session_.state() == State::connected ? 1 : 5);
     }
     teardown(false);
 }
@@ -878,7 +1061,20 @@ void Runtime::process(const float* const* in, float* const* out, int n) {
                    !gateFrames_.compare_exchange_weak(remaining, std::max(0, remaining - n))) {
             }
         }
+        const int previousFrames = actualFrames_.exchange(n, std::memory_order_relaxed);
+        const auto nowUs = std::chrono::duration_cast<std::chrono::microseconds>(
+            Session::Clock::now().time_since_epoch()).count();
+        if (previousFrames) {
+            if (previousFrames != n)
+                ++frameChanges_;
+            const auto late = (nowUs - lastCallbackUs_) / 1000.0 - 1000.0 * previousFrames / rate_.load();
+            if (late > maxCallbackDelayMs_.load(std::memory_order_relaxed))
+                maxCallbackDelayMs_.store(static_cast<int>(late), std::memory_order_relaxed);
+        }
+        lastCallbackUs_ = nowUs;
+        sentLevels_.observe(input, role_ == Role::pc ? 2 : 1, n);
         transport->process(input, out, n);
+        decodedLevels_.observe(out, outputs, n);
         float a = 0, b = 0;
         for (int i = 0; i < n; ++i) {
             a = std::max(a, std::abs(input[0][i]));
@@ -890,6 +1086,7 @@ void Runtime::process(const float* const* in, float* const* out, int n) {
                 b = std::max(b, std::abs(out[ch][i]));
             }
         }
+        outputLevels_.observe(out, outputs, n);
         inputMeter_ = a;
         outputMeter_ = b;
     }
@@ -898,18 +1095,37 @@ void Runtime::process(const float* const* in, float* const* out, int n) {
 std::string Runtime::diagnostics() const {
     const auto s = snapshot();
     const auto own = settings();
+    const auto mode = own.mode == Mode::speakerphone ? "Speakerphone" :
+                      own.mode == Mode::speaker ? "Speaker only" : "Mic only";
     return "AudioWire " AUDIOWIRE_VERSION "\nState: " + std::string(stateName(s.state)) +
-           "\nAudio: " + s.driver + "\nRoute: " + s.route +
+           "\nMode: " + mode + (s.muted ? " (muted)" : "") +
+           "\nSample rate: " + std::to_string(static_cast<int>(rate_.load())) +
+           " Hz, expected/last callback: " + std::to_string(frames_.load()) + "/" +
+           std::to_string(actualFrames_.load()) + " frames, changes: " + std::to_string(frameChanges_.load()) +
+           "\nCapture since audio start: " + s.driver + "\nRoute: " + s.route +
            "\nControl round-trip: " + std::to_string(static_cast<int>(s.latencyMs)) +
            " ms (not acoustic latency)\nAudio packets: " + std::to_string(s.packets) +
+#ifdef __APPLE__
+           "\nNetwork thread scheduling: " + (networkQoS_.load() ? "user initiated" : "default") +
+#endif
+           "\nLongest callback delay beyond expected: " + std::to_string(maxCallbackDelayMs_.load()) +
+           " ms\nLongest local network loop: " + std::to_string(s.longestNetworkLoopMs) +
+           " ms, loops at least 20 ms: " + std::to_string(s.slowNetworkLoops) +
+           "\nUDP send failures: " + std::to_string(s.sendFailures) +
+           "\nWaits over 1 second: " + std::to_string(s.longInterruptions) +
+           "\nSent input: " + sentLevels_.describe() +
+           "\nDecoded: " + decodedLevels_.describe() +
+           "\nOutput before device conversion: " + outputLevels_.describe() +
+           "\niPhone volume: " + std::to_string(s.volume) +
            "\nRejected packets: " + std::to_string(s.rejected) +
            "\nLost audio blocks: " + std::to_string(s.lost) +
            "\nLost by the other device: " + std::to_string(s.remoteLost) +
            "\nPlayback dropouts: " + std::to_string(s.dropouts) +
            "\nLongest wait for audio: " + std::to_string(s.longestWaitMs) + " ms" +
-           "\nWi-Fi voice priority: " + (s.voicePriority ? "requested" : "off") +
+           "\nWi-Fi voice priority: " + (s.voicePriority ? "requested" : own.voicePriority ? "unavailable" : "off") +
            "\nAudio reserve: " + std::to_string(s.bufferMs) +
-           " ms\nQuality: " + std::to_string(static_cast<int>(own.quality)) +
+           " ms (" + (own.bufferMs ? "fixed" : "automatic") + ", " +
+           std::to_string((s.bufferMs + 9) / 10 * 10) + " ms in codec blocks)\nQuality: " + std::to_string(static_cast<int>(own.quality)) +
            "\nFinding PCs on other subnets: " +
            (role_ == Role::pc ? (probePort_ ? "answering on UDP " + std::to_string(probePort_)
                                             : std::string("unavailable, port in use"))
@@ -942,6 +1158,34 @@ int runNetworkTest() {
         settings.mode = settings.audio.mode = Mode::speaker;
         settings.paired.clear();
         settings.autoConnect = false;
+        // Exercise the incremental parser without an audio or network thread. Each call must
+        // return with an incomplete frame, leaving the network loop free to drain audio.
+        {
+            Runtime receiver(Role::pc, settings, false);
+            juce::StreamingSocket listener, sender;
+            require(listener.createListener(0, "127.0.0.1") &&
+                        sender.connect("127.0.0.1", listener.getBoundPort(), 1000), "fragment test connect");
+            receiver.control_.reset(listener.waitForNextConnection());
+            require(receiver.control_ != nullptr, "fragment test accept");
+            SessionKeys keys{randomKey(), randomKey()};
+            SecureTransport tx(keys);
+            receiver.controlSecure_ = std::make_unique<SecureTransport>(SessionKeys{keys.receive, keys.transmit});
+            const auto plain = encodeControl({ControlKind::volume, .25, {}});
+            const auto frame = tx.seal(PacketKind::control, plain.data(), plain.size());
+            const uint8_t header[] = {0, 0, 0, static_cast<uint8_t>(frame.size())};
+            auto part = [&](const uint8_t* data, int n) {
+                require(sender.write(data, n) == n && receiver.control_->waitUntilReady(true, 1000) > 0,
+                        "fragment test write");
+                receiver.pumpControl();
+            };
+            part(header, 2);
+            require(receiver.incoming_.size() == 2, "partial control header");
+            part(header + 2, 2);
+            part(frame.data(), 3);
+            require(receiver.incoming_.size() == 7 && receiver.volume_ != .25f, "partial control payload");
+            part(frame.data() + 3, static_cast<int>(frame.size()) - 3);
+            require(receiver.incoming_.empty() && receiver.volume_ == .25f, "reassembled control frame");
+        }
         Runtime pc(Role::pc, settings, false);
         pc.attachAudioInfo(48000, 480, true, "Test microphone", "Test route");
         pc.start();
@@ -951,6 +1195,8 @@ int runNetworkTest() {
         client.mode = client.audio.mode = Mode::speakerphone;
         Runtime phone(Role::phone, client, false);
         phone.attachAudioInfo(48000, 480, true, "Test audio", "Test route");
+        phone.sendDiagnostics();
+        require(!phone.snapshot().sendingDiagnostics, "offline report queued");
         phone.start();
         Device host{settings.id, settings.name, "127.0.0.1", pc.tcpPort()};
         // An attacker can read the PC's PAKE proof and abandon the exchange. Each one must consume a guess.
@@ -1112,6 +1358,26 @@ int runNetworkTest() {
         };
         auto playing = audio(110);
         require(playing.first > 1 && playing.second > 1, "encrypted UDP audio failed a direction");
+        require(phone.gateFrames_ == 0, "startup microphone gate still active");
+        auto changed = phone.settings();
+        changed.voicePriority = false;
+        phone.updateSettings(changed);
+        phone.setControl({ControlKind::volume, 0.65, {}});
+        require(waitFor([&] { return std::abs(pc.snapshot().volume - 0.65f) < 0.001f; }) &&
+                    phone.gateFrames_ == 0, "unrelated setting muted the microphone");
+        require(phone.snapshot().canSendDiagnostics && pc.receivedDiagnostics().empty(), "report capability");
+        phone.sendDiagnostics();
+        auto duringReport = audio(20);
+        require(waitFor([&] { return phone.snapshot().reportStatus.find("Received") == 0; }) &&
+                    !phone.snapshot().sendingDiagnostics, "diagnostics receipt");
+        const auto both = pc.receivedDiagnostics();
+        require(both.find("Windows at receipt") != std::string::npos &&
+                    both.find("iPhone at send") != std::string::npos &&
+                    both.find("Test microphone") != std::string::npos && both.find("Test audio") != std::string::npos &&
+                    both.find("Wi-Fi voice priority: off") != std::string::npos &&
+                    both.find("samples above full scale") != std::string::npos &&
+                    both.find(client.id) == std::string::npos && both.find(settings.id) == std::string::npos &&
+                    duringReport.first > 1 && duringReport.second > 1, "paired reports during audio");
         phone.setControl({ControlKind::mute, 1, {}});
         require(waitFor([&] { return pc.snapshot().muted && phone.snapshot().muted; }),
                 "mute control missing");
@@ -1150,8 +1416,14 @@ int runNetworkTest() {
                     return pc.snapshot().state == State::idle && phone.snapshot().state == State::idle;
                 }),
                 "explicit disconnect failed");
+        require(!phone.snapshot().canSendDiagnostics && pc.receivedDiagnostics() == both,
+                "offline diagnostics state");
         phone.connect(host, "");
         require(waitFor(connected), "authenticated reconnect failed");
+        phone.sendDiagnostics();
+        require(waitFor([&] { return pc.receivedDiagnostics() != both &&
+                                     phone.snapshot().reportStatus.find("Received") == 0; }),
+                "fresh diagnostics after reconnect");
         phone.disconnect();
         require(waitFor([&] {
                     return pc.snapshot().state == State::idle && phone.snapshot().state == State::idle;
@@ -1161,8 +1433,10 @@ int runNetworkTest() {
         phone.forget(settings.id);
         require(waitFor([&] { return pc.settings().paired.empty() && phone.settings().paired.empty(); }),
                 "forget failed");
+        require(pc.receivedDiagnostics().empty(), "forget retained diagnostics");
         std::cout << "PASS: routed discovery, aborted PAKE attempt limit, wrong code, replaced/expired in-flight codes, single phone, mutual pairing, encrypted "
-                     "controls and bidirectional UDP Opus, live mute/unmute, spoof rejection, disconnect, "
+                     "controls and bidirectional UDP Opus, fragmented frames, report transfer and receipt, settings gate, live mute/unmute, "
+                     "spoof rejection, disconnect, "
                      "stored-key and automatic reconnect, forget\n";
         return 0;
     } catch (const std::exception& e) {

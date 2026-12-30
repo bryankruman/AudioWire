@@ -10,6 +10,7 @@ struct Settings {
     Quality quality = Quality::balanced;
     AudioOptions audio;
     bool autostart = true, notifications = true, autoConnect = true, autoRevert = true, allSound = false;
+    bool voicePriority = true;
     int bufferMs = 0;
     std::vector<Device> paired;
     static Settings load();

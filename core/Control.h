@@ -13,8 +13,11 @@ enum class ControlKind : std::uint8_t {
     rename,
     battery,
     bye,
-    driver
+    driver,
+    diagnostics,
+    diagnosticsAck
 };
+inline constexpr std::size_t maxDiagnosticsBytes = 4096;
 struct Control {
     ControlKind kind;
     double value = 0;

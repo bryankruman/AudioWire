@@ -30,7 +30,19 @@ If the phone's microphone permission was declined, enable it in iPhone Settings 
 
 Prefer a strong 5 GHz network. Start with Balanced quality. Increase the latency/stability reserve in Settings if needed; it moves in steps of 5 ms from 10 ms, and all the way left is automatic. Max quality sends PCM and needs more bandwidth. Low-power or hot iPhones use the voice preset.
 
-**Copy diagnostics** tells where the trouble is. "Longest wait for audio" and "Lost by the other device" point to the network; "Playback dropouts" counts the gaps heard on that device. To measure the link itself, run `scripts/measure-link.ps1` on the PC with the iPhone's and the router's addresses: trouble at the iPhone but not at the router is its Wi-Fi connection. A phone that looks for other networks goes quiet for 100 ms or more at a time.
+### Capture a cutout
+
+1. While still connected, tap **Send diagnostics** on the iPhone’s connected screen or in Settings. The phone sends one report directly to the connected PC over the encrypted control channel. It includes the audio route name, settings and counters. It excludes audio recordings, pairing codes and keys.
+2. Wait for the PC to confirm receipt. On Windows, select **Copy both reports** on the connected screen or in Settings. This copies the phone snapshot and the PC snapshot taken at receipt. Note who heard the cutout and when.
+3. If the PC needs an update or receipt times out, **Copy diagnostics** still works on each device. A new send replaces the previous pair of reports. The PC keeps the latest pair in memory until the app closes, another phone connects or you forget that phone.
+
+Compare changes during active playback. The capture counters start when the audio device starts. Network and peak counters restart with each connection.
+
+- **PC sound on the iPhone** — Check the Windows speaker ring for empty or partial ticks, dropped frames and WASAPI discontinuities. The phone can receive a valid packet containing silence. A player stopping can also empty the ring.
+- **iPhone microphone on the PC** — Check the iPhone for missing or discarded frames and input errors, then check Windows playback stops and microphone driver counters.
+- **Either direction** — Compare the longest packet wait with the local network loop and audio callback delays on each device. A long wait can include time the app itself was unable to send or read. Playback dropouts count receiver stops. They miss silence inserted before transmission. Samples above full scale flag possible overload, which sounds harsh on loud peaks.
+
+To compare Wi-Fi priority, change **Settings → Wi-Fi voice priority** on the sending device. Each device controls its own outgoing traffic. Keep quality, reserve, route and location fixed. Start a fresh connection for each run and compare equal periods of continuous playback. “Requested” means the OS accepted the request. The router may handle it differently. To measure the link separately, run `scripts/measure-link.ps1` with the phone and router addresses.
 
 The diagnostics latency is control-channel round-trip time. It does not include the audio pipeline or the speaker-to-microphone path and must not be used to claim the product's acoustic latency target.
 

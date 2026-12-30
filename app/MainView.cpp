@@ -57,6 +57,8 @@ MainView::MainView(Runtime& runtime, AudioPlatform* audio, bool phone)
       notifications_("Show notifications", "Tells you when your iPhone connects.", Trailing::toggle),
       autoRevert_("Restore PC sound on disconnect", "Switches Windows back to its previous speakers.",
                   Trailing::toggle),
+      priority_("Wi-Fi voice priority", "Ask the network to prioritize audio sent by this device.",
+                Trailing::toggle),
       permission_("iPhone permissions", "Microphone, camera and local network.", Trailing::chevron),
       source_("Source code and license", "GPLv3 with App Store permission. Based on SonoBus by Jesse Chappell.",
               Trailing::chevron) {
@@ -74,7 +76,7 @@ MainView::MainView(Runtime& runtime, AudioPlatform* audio, bool phone)
              &scan_, &connect_, &searchAgain_, &newCode_, &stop_, &allowNetwork_, &codeEntry_, &address_, &qr_,
              &countdown_, &badge_, &mode_, &volume_, &mute_, &disconnect_, &inputMeter_, &outputMeter_, &allSound_,
              &mirror_, &sound_, &name_, &autoConnect_, &background_, &aec_, &mix_, &force44100_, &autostart_,
-             &notifications_, &autoRevert_, &permission_, &source_, &capture_, &reserve_, &copy_})
+             &notifications_, &autoRevert_, &permission_, &source_, &capture_, &reserve_, &copy_, &send_, &copyBoth_, &priority_})
         body_.addChildComponent(c);
     for (const auto& q : qualities) {
         quality_.push_back(std::make_unique<Row>(q.title, q.detail, Trailing::choice));
@@ -165,11 +167,19 @@ MainView::MainView(Runtime& runtime, AudioPlatform* audio, bool phone)
         runtime_.updateSettings(s);
     };
     for (auto* toggle : {&autoConnect_, &background_, &aec_, &mix_, &force44100_, &autostart_, &notifications_,
-                         &mirror_, &autoRevert_})
+                         &mirror_, &autoRevert_, &priority_})
         toggle->onClick = [this] { saveSettings(); };
     sound_.onClick = [] { openSoundSettings(); };
     permission_.onClick = [] { openPermissionSettings(); };
     source_.onClick = [] { juce::URL("https://github.com/bryankruman/AudioWire").launchInDefaultBrowser(); };
+    send_.onClick = [this] { runtime_.sendDiagnostics(); };
+    copyBoth_.onClick = [this] {
+        const auto reports = runtime_.receivedDiagnostics();
+        if (!reports.empty()) {
+            juce::SystemClipboard::copyTextToClipboard(reports);
+            copyBoth_.setButtonText("Copied both reports");
+        }
+    };
     copy_.onClick = [this] {
         juce::SystemClipboard::copyTextToClipboard(runtime_.diagnostics());
         copy_.setButtonText("Copied");
@@ -272,6 +282,7 @@ void MainView::open(Page page) {
     localError_.clear();
     forgetting_.clear();
     copy_.setButtonText("Copy diagnostics");
+    copyBoth_.setButtonText("Copy both reports");
     resetScroll_ = dirty_ = true;
 }
 void MainView::refresh() {
@@ -582,6 +593,7 @@ void MainView::layoutConnected(const Snapshot& s) {
         addRow(sound_);
         endCard();
     }
+    layoutDiagnostics(s);
     place(disconnect_, 52);
 }
 void MainView::layoutCode(const Snapshot& s) {
@@ -612,6 +624,25 @@ void MainView::layoutAddress(const Snapshot& s) {
     connect_.setEnabled(true);
     place(connect_, 56, 12);
 }
+void MainView::layoutDiagnostics(const Snapshot& s) {
+    if (phone_) {
+        const bool connected = s.state == State::connected;
+        send_.setEnabled(connected && s.canSendDiagnostics && !s.sendingDiagnostics);
+        send_.setButtonText(s.sendingDiagnostics ? "Sending…" : "Send diagnostics");
+        place(send_, 50, 6);
+        const auto note = !s.reportStatus.empty() ? juce::String(s.reportStatus)
+            : !connected ? juce::String("Connect to a PC to send a report.")
+            : !s.canSendDiagnostics ? juce::String("Update AudioWire on the PC to receive reports.")
+            : "Send audio and network stats to " + juce::String(s.peer) + ". No recordings or pairing codes.";
+        text(note, 13, Weight::regular, Tone::muted, centred, 14);
+    } else if (!s.receivedAt.empty()) {
+        text("iPhone diagnostics received " + juce::Time::fromISO8601(juce::String(s.receivedAt))
+                 .toString(true, true, true, false),
+             13, Weight::regular, Tone::muted, centred, 6);
+        copyBoth_.setButtonText("Copy both reports");
+        place(copyBoth_, 50);
+    }
+}
 void MainView::layoutSettings(const Snapshot& s) {
     layoutNotice(s);
     section(phone_ ? "Name shown on your PC" : "Name shown on your iPhone");
@@ -639,6 +670,9 @@ void MainView::layoutSettings(const Snapshot& s) {
     }
 
     section("Latency and stability");
+    beginCard();
+    addRow(priority_);
+    endCard(8);
     beginCard();
     y_ += 14;
     x_ += 18;
@@ -689,6 +723,7 @@ void MainView::layoutSettings(const Snapshot& s) {
     x_ -= 18;
     width_ += 36;
     endCard();
+    layoutDiagnostics(s);
     place(copy_, 50, 16);
     beginCard();
     if (phone_)
@@ -705,6 +740,7 @@ std::string MainView::signature(const Snapshot& s) const {
                     s.connectingTo + '|' + s.peer + '|' + s.error + '|' + localError_ + '|' + code() + '|' +
                     (s.bonjourBlocked ? '1' : '0') + (nowMs() - searchStarted_ > 12000 ? '1' : '0') +
                     std::to_string(static_cast<int>(runtime_.settings().mode));
+    r += '|' + s.reportStatus + '|' + s.receivedAt + (s.canSendDiagnostics ? "Y" : "N");
     for (const auto& d : s.devices)
         r += '|' + d.id + d.name + d.host;
     r += '#';
@@ -939,6 +975,7 @@ void MainView::loadSettings() {
         quality_[i]->setToggleState(qualities[i].value == s.quality, juce::dontSendNotification);
     auto set = [](Row& r, bool on) { r.setToggleState(on, juce::dontSendNotification); };
     set(autoConnect_, s.autoConnect);
+    set(priority_, s.voicePriority);
     set(background_, s.audio.background);
     set(aec_, s.audio.aec);
     set(mix_, s.audio.mix);
@@ -977,6 +1014,7 @@ void MainView::saveSettings() {
     s.notifications = notifications_.getToggleState();
     s.autoRevert = autoRevert_.getToggleState();
     s.autoConnect = autoConnect_.getToggleState();
+    s.voicePriority = priority_.getToggleState();
     s.audio.captureDevice = capture_.getSelectedId() > 1 ? capture_.getText().toStdString() : "";
     try {
         runtime_.updateSettings(s);
@@ -1021,6 +1059,9 @@ int renderUi(const juce::File& directory) {
             p.snapshot.latencyMs = 6;
             p.snapshot.packets = 48210;
             p.snapshot.micAvailable = true;
+            p.snapshot.canSendDiagnostics = peer.id == pc.id;
+            if (peer.id == phone.id)
+                p.snapshot.receivedAt = "2026-12-30T14:30:00.000Z";
             p.paired = {peer};
         });
     };
@@ -1084,7 +1125,7 @@ int renderUi(const juce::File& directory) {
         for (const auto& shot : isPhone ? phoneShots : pcShots)
             for (const bool dark : {false, true}) {
                 const bool tall = shot.page == Page::settings;
-                view.setSize(isPhone ? 390 : 480, tall ? 1500 : isPhone ? 797 : 780);
+                view.setSize(isPhone ? 390 : 480, tall ? 1900 : isPhone ? 797 : 780);
                 view.preview(shot.state, shot.page, dark);
                 if (!save(view, juce::String(isPhone ? "phone-" : "windows-") + shot.name + (dark ? "-dark" : "")))
                     return 1;
