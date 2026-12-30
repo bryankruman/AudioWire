@@ -74,13 +74,31 @@ FAIL: network test: replaced code accepted an in-flight proof
 
 An exchange now records its originating code-window generation. A changed or expired window is rejected before pair-key persistence. The test covers both replacement and expiry, permits either an explicit rejection or connection close, and requires no remembered pair/connected session. All four suites pass after the fix.
 
+## Driver 0.1.2.0 in an isolated VM — December 29, 2026
+
+VirtualBox 7.2.22 guest without network or sound card: Windows 11 Enterprise evaluation, build 26100, one processor, test signing on, Secure Boot off, restorable snapshot `clean-test-mode`. The packages were signed inside the guest with a throwaway certificate. 0.1.3.0 is the same source with only the version raised, to have something to upgrade to. After every step the driver image in kernel memory was identified by its hash.
+
+| Step | Result |
+|---|---|
+| Fresh install, `AudioWireDriverFeed.exe --probe` | Loads; bad lengths, versions and requests and a second writer are refused |
+| Virtual microphone, recordings from "AudioWire Microphone" | 41 to 60 ms average delay in 12 recordings; two of them had 6 and 2 short gaps, on this one-processor guest |
+| Upgrade while `AudioWire.exe` holds the feed, first attempt | **Failed:** exit code 3010 (restart needed), old image stayed. Windows' audio services had refused the device's removal (Kernel-PnP event 225: `audiodg.exe`, `AudioEndpointBuilder`) |
+| The same after `AudioWireDriverSetup.exe` learned to stop those services during the swap | 10 of 10 swaps loaded the new image without a restart, 2 to 3 seconds each; the app stayed open and had the feed back within about a second; both services running afterwards |
+| Removal and new install while the app stays open | Image leaves memory; the app gets the new feed |
+| A program that never closes the feed | Exit code 3010; the new device works beside the old handle; the next install after it closes loads the new image |
+| From 0.1.1.0 | Exit code 3010, as expected: up to 0.1.1.0 the driver cannot leave memory without a restart |
+| The upgrade, removal and stubborn-program steps with Driver Verifier (`/standard /driver audiowire.sys`) | Same results; 16 loads and 16 unloads, no violation. Microphone delay 41 to 65 ms average in 4 more recordings, two of them with one short gap. About five minutes, not 24 hours |
+| Crash dumps | None |
+
+This covers parts of DRV-02, DRV-03 and DRV-05 [install, feed checks, Verifier]. Not covered: the 24-hour Verifier run, sleep/resume, HVCI, every audio format, and ARM64.
+
 ## Blocked or not executed
 
 | Gate | Current limitation | What would settle it |
 |---|---|---|
 | iOS device | Hosted simulator build passed. MacBook Air connection work is held; test iPhone setup and physical execution remain pending. | Resume the designated Mac setup when requested, provision a real iPhone, and execute the device checklist. |
 | Windows ARM64 app/core | Hosted app/core cross-compilation now passes. Local target tools are now installed; no local ARM64 app build or ARM64 hardware runtime check is claimed. | Execute runtime checks on ARM64 hardware. |
-| Driver VM and 24-hour Verifier | No dedicated, snapshotted driver-test VM designated; no self-hosted WDK runner registered. | Identify/provision the VM and supported build host; execute and retain all driver acceptance evidence. |
+| Rest of the driver VM matrix and 24-hour Verifier | A snapshotted VM exists and the live-upgrade steps above ran in it; the other rows of DEVICE_VALIDATION.md did not. No self-hosted WDK runner registered. | Execute the remaining rows and retain the evidence. |
 | Hosted CI | All six jobs pass at `a38b556`; simulator artifact inspection also passes. | Rerun for a future release source revision; physical-device, kernel and signed-distribution gates remain separate. |
 | Physical audio and UX | No PC/iPhone call, echo/one-way acoustic latency/Wi-Fi recovery, screen reader or large-text result. | Complete DEVICE_VALIDATION.md on actual target hardware. |
 | Independent security review | Review packet and public fixtures prepared; no external reviewer engaged or approval obtained. | Reviewer independently reproduces vectors, resolves findings and signs off on the exact release revision. |

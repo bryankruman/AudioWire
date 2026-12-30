@@ -22,7 +22,7 @@ Without the AudioWire driver, speaker mode captures the normal Windows output. T
 
 ## A call app cannot use the iPhone microphone
 
-A normal Windows input device requires the AudioWire kernel driver. Source code or the Windows executable alone does not install one. Install only a validated signed package, or use an isolated developer VM for a test-signed candidate. Managed PC policy may block installation.
+A normal Windows input device requires the AudioWire kernel driver. Source code or the Windows executable alone does not install one. Install only a validated signed package, or use an isolated developer VM for a test-signed candidate. Managed PC policy may block installation. Upgrading or removing the driver silences all sound on the PC for a few seconds, because Windows' audio services have to let go of the old one. If it still asks for a restart, the old driver stays in use until then.
 
 If the phone's microphone permission was declined, enable it in iPhone Settings and select microphone or speakerphone mode again.
 

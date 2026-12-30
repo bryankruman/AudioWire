@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <iostream>
 #include <newdev.h>
+#include <optional>
 #include <setupapi.h>
 #include <shellapi.h>
 #include <shlobj.h>
@@ -20,8 +21,70 @@ static bool isAudioWire(HDEVINFO set, SP_DEVINFO_DATA& device) {
             return true;
     return false;
 }
+// While a program uses the AudioWire speaker or microphone, Windows' audio services hold the
+// device and refuse its removal, and the new driver then waits for a restart. They are
+// stopped for the moment the driver is swapped, and started again whatever happens.
+class PausedAudio {
+    SC_HANDLE manager_ = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    std::vector<std::wstring> stopped_;
+    void stop(const std::wstring& name) {
+        SC_HANDLE service = OpenServiceW(
+            manager_, name.c_str(), SERVICE_STOP | SERVICE_QUERY_STATUS | SERVICE_ENUMERATE_DEPENDENTS);
+        if (!service)
+            return;
+        // Services that need this one have to stop before it.
+        DWORD bytes = 0, count = 0;
+        EnumDependentServicesW(service, SERVICE_ACTIVE, nullptr, 0, &bytes, &count);
+        std::vector<BYTE> buffer(bytes);
+        auto dependents = reinterpret_cast<ENUM_SERVICE_STATUSW*>(buffer.data());
+        if (bytes && EnumDependentServicesW(service, SERVICE_ACTIVE, dependents, bytes, &bytes, &count))
+            for (DWORD i = 0; i < count; ++i)
+                stop(dependents[i].lpServiceName);
+        SERVICE_STATUS status{};
+        if (ControlService(service, SERVICE_CONTROL_STOP, &status)) {
+            stopped_.push_back(name);
+            for (int i = 0; i < 100 && QueryServiceStatus(service, &status) &&
+                            status.dwCurrentState != SERVICE_STOPPED;
+                 ++i)
+                Sleep(100);
+        }
+        CloseServiceHandle(service);
+    }
+
+public:
+    PausedAudio() {
+        if (manager_)
+            stop(L"AudioEndpointBuilder"); // stops Windows Audio, which needs it, as well
+    }
+    ~PausedAudio() {
+        for (auto name = stopped_.rbegin(); name != stopped_.rend(); ++name)
+            if (SC_HANDLE service = OpenServiceW(manager_, name->c_str(), SERVICE_START)) {
+                StartServiceW(service, 0, nullptr);
+                CloseServiceHandle(service);
+            }
+        if (manager_)
+            CloseServiceHandle(manager_);
+    }
+    PausedAudio(const PausedAudio&) = delete;
+    PausedAudio& operator=(const PausedAudio&) = delete;
+};
+static bool isInstalled() {
+    HDEVINFO set = SetupDiGetClassDevsW(&media, nullptr, nullptr, 0);
+    if (set == INVALID_HANDLE_VALUE)
+        return false;
+    bool found = false;
+    SP_DEVINFO_DATA device{};
+    device.cbSize = sizeof(device);
+    for (DWORD i = 0; !found && SetupDiEnumDeviceInfo(set, i, &device); ++i)
+        found = isAudioWire(set, device);
+    SetupDiDestroyDeviceInfoList(set);
+    return found;
+}
 static int install(const std::wstring& inf) {
     BOOL reboot = FALSE;
+    std::optional<PausedAudio> paused;
+    if (isInstalled())
+        paused.emplace();
     if (UpdateDriverForPlugAndPlayDevicesW(nullptr, L"ROOT\\AudioWire", inf.c_str(), INSTALLFLAG_FORCE,
                                            &reboot))
         return reboot ? 3010 : 0;
@@ -50,6 +113,9 @@ static int install(const std::wstring& inf) {
     return error ? static_cast<int>(error) : reboot ? 3010 : 0;
 }
 static int uninstall() {
+    std::optional<PausedAudio> paused;
+    if (isInstalled())
+        paused.emplace();
     HDEVINFO set = SetupDiGetClassDevsW(&media, nullptr, nullptr, 0);
     if (set == INVALID_HANDLE_VALUE)
         return static_cast<int>(GetLastError());

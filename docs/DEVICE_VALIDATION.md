@@ -1,6 +1,6 @@
 # AudioWire device and driver acceptance
 
-Status: **not executed on a physical iPhone or driver VM**. This runbook describes the evidence required to close the release gates; a checkbox or source inspection is not a result. Record the tested commit, binary SHA-256, platform/SDK/device versions, operator, result, and evidence path for each row. Do not retain live pairing codes, keys, audio from other people, or signing credentials.
+Status: **not executed on a physical iPhone; partly executed in a driver VM** (December 29, 2026, see VALIDATION_STATUS.md). This runbook describes the evidence required to close the release gates; a checkbox or source inspection is not a result. Record the tested commit, binary SHA-256, platform/SDK/device versions, operator, result, and evidence path for each row. Do not retain live pairing codes, keys, audio from other people, or signing credentials.
 
 ## iPhone and Windows test environment
 
@@ -39,6 +39,8 @@ verifier /standard /driver audiowire.sys
 verifier /reset
 AudioWireDriverSetup.exe uninstall
 ```
+
+In VirtualBox, taking or restoring a snapshot turns Secure Boot back on, and Windows then ignores test signing: run `VBoxManage modifynvram <vm> secureboot --disable` after each one, and `bcdedit /set testsigning on` once more inside the guest.
 
 The Verifier setup takes effect after a VM reboot. The 24-hour run begins only when the verified driver is loaded with the intended checks active. Before/after `verifier /querysettings` and `verifier /query` output belongs in the evidence; starting a process is not a completed 24-hour pass. Snapshot restore is the rollback if the VM cannot boot. These commands are a plan, not a record that they ran.
 
