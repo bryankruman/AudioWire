@@ -74,8 +74,8 @@ MainView::MainView(Runtime& runtime, AudioPlatform* audio, bool phone)
     addChildComponent(backButton_);
     for (juce::Component* c : std::initializer_list<juce::Component*>{
              &scan_, &connect_, &searchAgain_, &newCode_, &stop_, &allowNetwork_, &codeEntry_, &address_, &qr_,
-             &countdown_, &badge_, &mode_, &volume_, &mute_, &disconnect_, &inputMeter_, &outputMeter_, &allSound_,
-             &mirror_, &sound_, &name_, &autoConnect_, &background_, &aec_, &mix_, &force44100_, &autostart_,
+             &countdown_, &badge_, &mode_, &volume_, &mute_, &resumeAudio_, &disconnect_, &inputMeter_, &outputMeter_,
+             &allSound_, &mirror_, &sound_, &name_, &autoConnect_, &background_, &aec_, &mix_, &force44100_, &autostart_,
              &notifications_, &autoRevert_, &permission_, &source_, &capture_, &reserve_, &copy_, &send_, &copyBoth_, &priority_})
         body_.addChildComponent(c);
     for (const auto& q : qualities) {
@@ -140,6 +140,10 @@ MainView::MainView(Runtime& runtime, AudioPlatform* audio, bool phone)
     };
     stop_.onClick = [this] { runtime_.disconnect(); };
     disconnect_.onClick = [this] { runtime_.disconnect(); };
+    resumeAudio_.onClick = [this] {
+        if (audio_)
+            audio_->resume();
+    };
     mute_.onClick = [this] {
         runtime_.setControl({ControlKind::mute, runtime_.snapshot().muted ? 0.0 : 1.0, {}});
     };
@@ -548,15 +552,20 @@ void MainView::layoutPcSetup(const Snapshot& s) {
 }
 void MainView::layoutConnected(const Snapshot& s) {
     const auto mode = preview_ ? preview_->mode : runtime_.settings().mode;
-    badge_.set(ui::Badge::Look::live, phone_ ? Icon::wave : Icon::phone);
+    const bool paused = phoneAudioPaused();
+    badge_.set(paused ? ui::Badge::Look::quiet : ui::Badge::Look::live, phone_ ? Icon::wave : Icon::phone);
     place(badge_, 120, 8);
     text("Connected", 14, Weight::medium, Tone::accent, centred, 2);
     text(s.peer, 26, Weight::bold, Tone::normal, centred, 4);
-    text(" ", 14, Weight::regular, Tone::muted, centred, 18);
+    // A blank placeholder can measure zero lines and clip the live status.
+    text("Audio", 14, Weight::regular, Tone::muted, centred, 18);
     routeText_ = texts_[textsUsed_ - 1];
     layoutNotice(s);
+    if (paused)
+        place(resumeAudio_, 52);
     place(mode_, 76, 10);
-    text(mode == Mode::speakerphone ? "PC sound plays on the iPhone, and its microphone works on the PC."
+    text(paused ? "Finish using audio in the other app, then tap Resume audio."
+         : mode == Mode::speakerphone ? "PC sound plays on the iPhone, and its microphone works on the PC."
          : mode == Mode::speaker    ? "PC sound plays on the iPhone. The iPhone microphone is off."
                                     : "The iPhone is the PC's microphone. PC sound stays on the PC.",
          13, Weight::regular, Tone::muted, centred, 18);
@@ -734,6 +743,9 @@ void MainView::layoutSettings(const Snapshot& s) {
 }
 
 // ---- State -----------------------------------------------------------------------------------------------
+bool MainView::phoneAudioPaused() const {
+    return phone_ && (preview_ ? preview_->paused : audio_ && audio_->interrupted());
+}
 std::string MainView::signature(const Snapshot& s) const {
     // Everything that changes which controls are shown. Levels and counters are updated in place instead.
     std::string r = std::to_string(static_cast<int>(page_)) + '|' + std::to_string(static_cast<int>(s.state)) + '|' +
@@ -741,6 +753,8 @@ std::string MainView::signature(const Snapshot& s) const {
                     (s.bonjourBlocked ? '1' : '0') + (nowMs() - searchStarted_ > 12000 ? '1' : '0') +
                     std::to_string(static_cast<int>(runtime_.settings().mode));
     r += '|' + s.reportStatus + '|' + s.receivedAt + (s.canSendDiagnostics ? "Y" : "N");
+    if (phoneAudioPaused())
+        r += "|paused";
     for (const auto& d : s.devices)
         r += '|' + d.id + d.name + d.host;
     r += '#';
@@ -758,21 +772,24 @@ void MainView::updateLive(const Snapshot& s) {
     mute_.setTitle(mute_.getButtonText());
     mute_.setIcon(s.muted ? Icon::microphoneOff : Icon::microphone);
     mute_.setStyle(s.muted ? Action::Style::danger : Action::Style::secondary);
-    inputMeter_.setLevel(s.input);
-    outputMeter_.setLevel(s.output);
-    badge_.advance(std::max(s.input, s.output));
+    const bool paused = phoneAudioPaused();
+    inputMeter_.setLevel(paused ? 0 : s.input);
+    outputMeter_.setLevel(paused ? 0 : s.output);
+    badge_.advance(paused ? 0 : std::max(s.input, s.output));
     for (int i = 0; i < rows_.used; ++i)
         rows_.items[i]->advance();
     if (routeText_) {
         juce::String line;
-        if (phone_)
+        if (paused)
+            line = "iPhone audio paused";
+        else if (phone_)
             line = "Playing on " + juce::String(s.route.empty() ? "iPhone Speaker" : s.route);
         else {
             line = modeName(mode);
             if (s.battery >= 0)
                 line += ", " + juce::String(static_cast<int>(s.battery)) + "% battery";
         }
-        routeText_->set(line, 14, Weight::regular, Tone::muted, centred);
+        routeText_->set(line, 14, Weight::regular, paused ? Tone::warning : Tone::muted, centred);
     }
     if (!phone_) {
         const auto active = code();
@@ -1066,6 +1083,8 @@ int renderUi(const juce::File& directory) {
         });
     };
     auto muted = connected(pc);
+    auto paused = connected(pc);
+    paused.paused = true;
     muted.snapshot.muted = true;
     muted.snapshot.input = 0;
     auto speakerOnly = connected(pc);
@@ -1093,6 +1112,7 @@ int renderUi(const juce::File& directory) {
         {"code", Page::code, state([&](auto& p) { p.snapshot.devices = {pc}; })},
         {"address", Page::address, state([](auto&) {})},
         {"connected", Page::home, connected(pc)},
+        {"paused", Page::home, paused},
         {"muted", Page::home, muted},
         {"speaker-only", Page::home, speakerOnly},
         {"settings", Page::settings, connected(pc)},

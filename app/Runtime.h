@@ -44,6 +44,7 @@ class Runtime {
     void disconnect();
     // Looks for PCs again from the start, for example after the app returns to the foreground.
     void searchAgain();
+    void foregrounded();
     void forget(const std::string& id);
     void setControl(Control);
     void updateSettings(const Settings&);
@@ -55,7 +56,7 @@ class Runtime {
         return tcpPort_;
     }
     uint16_t udpPort() const {
-        return udpPort_;
+        return udpPort_.load();
     }
     uint16_t probePort() const {
         return probePort_;
@@ -64,7 +65,11 @@ class Runtime {
     void sendDiagnostics();
     std::string receivedDiagnostics() const;
     void process(const float* const*, float* const*, int);
-    void attachAudioInfo(double rate, int frames, bool microphone, std::string status, std::string route);
+    void beginPhoneAudioStart() {
+        phoneAudioStarting_ = true;
+    }
+    void attachAudioInfo(double rate, int frames, bool microphone, std::string status, std::string route,
+                         bool started = false);
     void reportError(std::string error) {
         std::lock_guard<std::mutex> l(mutex_);
         snapshot_.error = std::move(error);
@@ -76,6 +81,8 @@ class Runtime {
   private:
     friend int runNetworkTest();
     void run();
+    void openAudioSocket();
+    void detachAudio();
     void notify() {
         wake_.signal();
     }
@@ -131,11 +138,13 @@ class Runtime {
         std::optional<Device> bonjour, routed;
     };
     std::map<std::string, Sighting> sightings_;
-    uint16_t tcpPort_ = 0, udpPort_ = 0, probePort_ = 0, remotePort_ = 0;
+    uint16_t tcpPort_ = 0, probePort_ = 0, remotePort_ = 0;
+    std::atomic<uint16_t> udpPort_{0};
     Device remote_;
     std::unique_ptr<Transport> transport_;
     std::unique_ptr<SecureTransport> audioSecure_, controlSecure_;
     std::atomic<Transport*> realtime_{nullptr};
+    std::atomic<bool> phoneAudioStarting_{false};
     std::atomic<unsigned> callbacks_{0};
     std::atomic<int> mode_{0}, quality_{0};
     std::atomic<bool> mute_{false}, micAvailable_{false};
@@ -148,6 +157,8 @@ class Runtime {
     double disconnectDeadline_ = 0;
     double lastPing_ = 0, lastBattery_ = -2;
     uint64_t packets_ = 0, rejected_ = 0, sendFailures_ = 0;
+    std::atomic<unsigned> mediaReconnects_{0};
+    Session::Clock::time_point nextMediaRecovery_{};
     PeakStats sentLevels_, decodedLevels_, outputLevels_;
     std::atomic<int> actualFrames_{0}, frameChanges_{0}, maxCallbackDelayMs_{0};
     std::int64_t lastCallbackUs_ = 0;

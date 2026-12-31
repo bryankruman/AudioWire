@@ -12,6 +12,7 @@ class MainView : public juce::Component, private juce::Timer {
         std::string code, address;
         std::vector<Device> paired;
         Mode mode = Mode::speakerphone;
+        bool paused = false;
     };
     MainView(Runtime&, AudioPlatform*, bool phone);
     ~MainView() override;
@@ -39,6 +40,7 @@ class MainView : public juce::Component, private juce::Timer {
     std::string code() const;
     std::string signature(const Snapshot&) const;
     void updateLive(const Snapshot&);
+    bool phoneAudioPaused() const;
 
     void layout();
     void show(juce::Component&);
@@ -108,6 +110,7 @@ class MainView : public juce::Component, private juce::Timer {
     ui::Segments mode_;
     juce::Slider volume_;
     ui::Action mute_{"Mute microphone", ui::Action::Style::secondary, ui::Icon::microphone},
+        resumeAudio_{"Resume audio", ui::Action::Style::primary, ui::Icon::refresh},
         disconnect_{"Disconnect", ui::Action::Style::danger, ui::Icon::power};
     ui::Meter inputMeter_, outputMeter_;
     ui::Row allSound_, mirror_, sound_;

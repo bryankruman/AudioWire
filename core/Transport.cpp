@@ -6,6 +6,7 @@
 #include <aoo/aoo_pcm.h>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
@@ -47,6 +48,22 @@ void Transport::stop() {
     }
     if (sink_)
         sink_->uninvite_all();
+}
+void Transport::resetPhoneAudio(double sampleRate) {
+    // Reset the codec clocks and both queues, including any partial microphone
+    // block. Keep the remote format so compact packets still work after a pause.
+    const auto elapsed = playedMs();
+    rate_ = static_cast<int>(sampleRate);
+    maxFrames_ = std::clamp(rate_ / 100, 1, 4096);
+    microphone_.resize(maxFrames_);
+    left_.resize(maxFrames_);
+    right_.resize(maxFrames_);
+    captured_ = remaining_ = 0;
+    played_ = elapsed * rate_ / 1000;
+    quiet_ = 0;
+    dry_ = Dry::no;
+    if (!source_->setup(rate_, maxFrames_, 1) || !sink_->setup(rate_, maxFrames_, 2))
+        throw std::runtime_error("iPhone audio could not restart");
 }
 void Transport::setQuality(Quality q) {
     if (quality_ == q)
@@ -150,22 +167,26 @@ int32_t Transport::reply(void* user, const char* data, int32_t n) {
     self->send_(data, n);
     return n;
 }
-void Transport::receive(const char* data, int n) {
+bool Transport::receive(const char* data, int n) {
     using namespace std::chrono;
-    receiveAt(data, n, duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
+    return receiveAt(data, n, duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
 }
-void Transport::receiveAt(const char* data, int n, std::int64_t arrivalMs) {
+bool Transport::receiveAt(const char* data, int n, std::int64_t arrivalMs) {
     if (!data || n <= 0)
-        return;
+        return false;
     int type = 0, id = 0;
-    if (!aoo_parse_pattern(data, n, &type, &id))
-        return;
-    if (type == AOO_TYPE_SOURCE)
+    const int offset = aoo_parse_pattern(data, n, &type, &id);
+    if (!offset)
+        return false;
+    if (type == AOO_TYPE_SOURCE) {
         source_->handle_message(data, n, this, reply);
-    else {
-        noteArrival(arrivalMs);
-        sink_->handle_message(data, n, this, reply);
+        return false;
     }
+    noteArrival(arrivalMs);
+    const bool accepted = sink_->handle_message(data, n, this, reply) != 0;
+    return accepted && (id == AOO_ID_NONE ||
+                        (n - offset > AOO_MSG_DATA_LEN &&
+                         std::memcmp(data + offset, AOO_MSG_DATA, AOO_MSG_DATA_LEN + 1) == 0));
 }
 int32_t Transport::events(void* user, const aoo_event** list, int32_t n) {
     auto* self = static_cast<Transport*>(user);

@@ -31,7 +31,11 @@ class AudioPlatform {
     virtual bool interrupted() const {
         return false;
     }
-    virtual bool needsRestart() const {
+    virtual bool canStart(bool /*allowBackground*/) const {
+        return true;
+    }
+    virtual void resume() {}
+    virtual bool needsRestart() {
         return false;
     }
     virtual bool lowPower() const {

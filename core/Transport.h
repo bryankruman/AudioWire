@@ -13,14 +13,17 @@ class Transport {
     ~Transport();
     void start();
     void stop();
+    // Network thread, with process() detached. Preserve the peer and learned reserve.
+    void resetPhoneAudio(double sampleRate);
     void setQuality(Quality);
     void setBufferMs(int);
     void process(const float* const* input, float* const* output, int frames) noexcept;
     // The same with a given OSC time, so a test can run minutes of audio in seconds.
     void process(const float* const* input, float* const* output, int frames, std::uint64_t oscTime) noexcept;
-    void receive(const char*, int);
+    // True only for audio data accepted by the sink, excluding pings and format messages.
+    bool receive(const char*, int);
     // Monotonic packet time, also used by the simulated link.
-    void receiveAt(const char*, int, std::int64_t arrivalMs);
+    bool receiveAt(const char*, int, std::int64_t arrivalMs);
     void sendPending();
     std::uint64_t lostBlocks() const {
         return lost_.load();

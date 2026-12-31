@@ -11,7 +11,9 @@ void Session::beginPairing() {
 void Session::connected(Clock::time_point now) {
     state_ = State::connected;
     attempts_ = 0;
-    lastReceived_ = now;
+    lastReceived_ = lastAudio_ = now;
+    firstSendFailure_.reset();
+    writesStalled_ = false;
 }
 void Session::received(Clock::time_point now) {
     lastReceived_ = now;

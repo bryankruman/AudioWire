@@ -2,6 +2,7 @@
 #include "core/AudioStats.h"
 #include "core/Control.h"
 #include "core/Pairing.h"
+#include "core/PhoneAudioRecovery.h"
 #include "core/Probe.h"
 #include "core/SecureTransport.h"
 #include "core/Session.h"
@@ -108,6 +109,19 @@ void sessionTests() {
     rejects([&] { s.beginPairing(); }, "cannot replace connected peer");
     check(!s.timedOut(t + std::chrono::seconds(2)), "heartbeat healthy");
     check(s.timedOut(t + std::chrono::seconds(4)), "heartbeat timeout");
+    s.received(t + std::chrono::seconds(3));
+    check(!s.timedOut(t + std::chrono::seconds(4)) && s.audioStalled(t + std::chrono::seconds(4)),
+          "live controls do not hide a stalled audio stream");
+    s.receivedAudio(t + std::chrono::seconds(7));
+    check(s.timedOut(t + std::chrono::seconds(7)) && !s.audioStalled(t + std::chrono::seconds(7)),
+          "audio does not hide lost controls");
+    s.audioSent(false, t + std::chrono::seconds(7));
+    s.receivedAudio(t + std::chrono::seconds(10));
+    check(!s.audioStalled(t + std::chrono::seconds(10)), "one failed write then pause is not a stall");
+    s.audioSent(false, t + std::chrono::seconds(10));
+    check(s.audioStalled(t + std::chrono::seconds(10)), "sustained UDP write failure");
+    s.audioSent(true, t + std::chrono::seconds(10));
+    check(!s.audioStalled(t + std::chrono::seconds(10)), "successful write clears transient error");
     s.lost(t);
     check(!s.retryDue(t) && s.retryDue(t + std::chrono::seconds(1)), "first reconnect one second");
     s.retryFailed(t);
@@ -122,7 +136,47 @@ void sessionTests() {
     s.connected(t);
     check(s.attempts() == 0, "successful reconnect resets retries");
     s.disconnect();
+    s.networkAvailable(t);
     check(s.state() == State::idle && !s.retryDue(t), "explicit disconnect stops retries");
+}
+void recoveryTests() {
+    using namespace std::chrono_literals;
+    using Stall = PhoneAudioRecovery::Stall;
+    PhoneAudioRecovery recovery;
+    const auto t = PhoneAudioRecovery::Clock::now();
+    recovery.started(t, 0, 0);
+    check(recovery.canStart(true, true) && !recovery.canStart(true, false), "respect background preference");
+    check(recovery.poll(t + 1s, 0, 0, true) == Stall::none, "startup grace");
+    check(recovery.poll(t + 1500ms, 0, 10, true) == Stall::render, "missing render callbacks");
+    recovery.started(t + 2s, 0, 10);
+    check(recovery.poll(t + 5s, 50, 10, true) == Stall::microphone, "input alone stopped");
+    check(recovery.poll(t + 6s, 60, 10, false) == Stall::none, "speaker only needs no input");
+    check(recovery.poll(t + 30s, 100, 100, true) == Stall::none, "healthy callbacks after timer pause");
+    recovery.legacyInterruption(false, false);
+    check(!recovery.canStart(false, true) && recovery.poll(t + 60s, 100, 100, true) == Stall::none,
+          "no watchdog restart during a call");
+    recovery.ended(true);
+    check(recovery.canStart(true, true) && !recovery.canStart(true, false), "resume in background only if enabled");
+    recovery.legacyInterruption(false, false);
+    recovery.becameActive();
+    check(recovery.canStart(false, false), "foreground recovers missing end notification");
+    recovery.legacyInterruption(true, true);
+    check(recovery.canStart(false, false), "late suspension notice does not strand foreground audio");
+    recovery.systemDeactivated();
+    recovery.becameActive();
+    check(recovery.paused(), "app activation cannot override system deactivation");
+    recovery.ended(true);
+    check(recovery.canStart(false, true), "system recommended resumption");
+    recovery.legacyInterruption(false, true);
+    recovery.ended(false);
+    recovery.becameActive();
+    check(recovery.paused(), "no automatic start without resume hint");
+    recovery.resume();
+    check(recovery.canStart(false, true), "manual resume available");
+    recovery.requireUser();
+    recovery.ended(true);
+    recovery.becameActive();
+    check(recovery.paused(), "media reset needs user action");
 }
 void controlTests() {
     for (auto c : {Control{ControlKind::mute, 1, {}}, Control{ControlKind::volume, 0.5, {}},
@@ -220,7 +274,7 @@ void ringTests() {
     check(good, "ring acquire/release concurrency");
 }
 void audioTests(int phoneRate = 48000) {
-    const int phoneFrames = phoneRate / 100;
+    int phoneFrames = phoneRate / 100;
     // A real AOO encoder/decoder test: packets traverse two encrypted sessions.
     auto key = randomKey(), n1 = randomKey(), n2 = randomKey();
     SecureTransport s1(deriveSessionKeys(key, n1, n2, Role::pc)),
@@ -245,6 +299,12 @@ void audioTests(int phoneRate = 48000) {
     const float* fi[] = {mic};
     float* fo[] = {toPhoneL, toPhoneR};
     for (int block = 0; block < 100; ++block) {
+        if (block == 50) {
+            check(speaker && microphone, "two-way audio before route change");
+            speaker = microphone = false;
+            phoneFrames = phoneFrames == 480 ? 441 : 480;
+            f.resetPhoneAudio(phoneFrames * 100);
+        }
         for (int i = 0; i < 480; ++i) {
             l[i] = r[i] = 0.1f * std::sin((block * 480 + i) * 0.05f);
             mic[i] = 0.1f * std::sin((block * 480 + i) * 0.04f);
@@ -347,6 +407,7 @@ int main() {
         probeTests();
         secureTests();
         sessionTests();
+        recoveryTests();
         controlTests();
         ringTests();
         captureTests();

@@ -129,7 +129,7 @@ class App final : public juce::JUCEApplication, private juce::Timer {
             runtime_ = std::make_unique<Runtime>(phone ? Role::phone : Role::pc, settings);
             audio_ = makeAudioPlatform();
             audioOptions_ = settings.audio;
-            if (!phone || !records(settings.mode))
+            if (!phone)
                 startAudio();
             runtime_->start();
             window_ = std::make_unique<Window>(new MainView(*runtime_, audio_.get(), phone));
@@ -152,13 +152,19 @@ class App final : public juce::JUCEApplication, private juce::Timer {
     void startAudio() {
         if (juce::Time::getMillisecondCounterHiRes() < audioRetryAfter_)
             return;
+#if JUCE_IOS
+        if (!audio_->canStart(audioOptions_.background))
+            return;
+        runtime_->beginPhoneAudioStart();
+#endif
         try {
             audio_->start(audioOptions_, [this](auto input, auto output, int frames) {
                 runtime_->process(input, output, frames);
             });
             runtime_->attachAudioInfo(audio_->sampleRate(), audio_->maxFrames(),
-                                      audio_->microphoneAvailable(), audio_->status(), audio_->route());
+                                      audio_->microphoneAvailable(), audio_->status(), audio_->route(), true);
             audioStarted_ = true;
+            audioRetryAfter_ = 0;
             runtime_->reportError("");
         } catch (const std::exception& e) {
             audio_->stop();
@@ -197,8 +203,8 @@ class App final : public juce::JUCEApplication, private juce::Timer {
     }
     // iOS can drop sockets and change networks while the app is suspended, so look for the PC again.
     void resumed() override {
-        if (runtime_ && runtime_->snapshot().state != State::connected)
-            runtime_->searchAgain();
+        if (runtime_)
+            runtime_->foregrounded();
     }
 
   private:
@@ -211,6 +217,22 @@ class App final : public juce::JUCEApplication, private juce::Timer {
         auto s = runtime_->snapshot();
         auto own = runtime_->settings();
 #if JUCE_IOS
+        if (s.state != State::connected && s.state != State::reconnecting) {
+            if (audioStarted_) {
+                audio_->stop();
+                audioStarted_ = false;
+            }
+            return;
+        }
+        if (!audio_->canStart(own.audio.background)) {
+            if (audioStarted_) {
+                audio_->stop();
+                audioStarted_ = false;
+            }
+            runtime_->attachAudioInfo(audio_->sampleRate(), audio_->maxFrames(), false, audio_->status(),
+                                      audio_->route());
+            return;
+        }
         if (permissionPending_)
             return;
         if (!records(own.mode)) {
@@ -249,10 +271,7 @@ class App final : public juce::JUCEApplication, private juce::Timer {
                     permissionPending_ = false;
                     if (granted) {
                         permissionPromptedDenied_ = false;
-                        audioOptions_ = runtime_->settings().audio;
-                        if (audioStarted_)
-                            audio_->stop();
-                        startAudio();
+                        // The next tick rechecks connection, mode and background policy.
                     } else {
                         permissionPromptedDenied_ = true;
                         handleDenied();
@@ -269,7 +288,7 @@ class App final : public juce::JUCEApplication, private juce::Timer {
         }
         const auto& desired = own.audio;
 #if JUCE_IOS
-        const bool needsRestart = audio_->needsRestart() || desired.mode != audioOptions_.mode ||
+        const bool needsRestart = (audioStarted_ && audio_->needsRestart()) || desired.mode != audioOptions_.mode ||
                                   desired.mix != audioOptions_.mix || desired.aec != audioOptions_.aec ||
                                   desired.force44100 != audioOptions_.force44100 ||
                                   desired.background != audioOptions_.background;
@@ -280,6 +299,7 @@ class App final : public juce::JUCEApplication, private juce::Timer {
         if (audioStarted_ && needsRestart) {
             audioOptions_ = desired;
             audio_->stop();
+            audioStarted_ = false;
             startAudio();
             if (own.allSound)
                 audio_->useAsDefault(true);

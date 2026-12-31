@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "platform/AudioPlatform.h"
 #include "core/AudioRing.h"
+#include "core/PhoneAudioRecovery.h"
 #import <AVFoundation/AVFoundation.h>
 #import <AudioToolbox/AudioToolbox.h>
 #import <UIKit/UIKit.h>
@@ -16,7 +17,108 @@
 namespace aw {
 class VoiceProcessingAudioIODevice final : public AudioPlatform {
   public:
+    // Keep observers installed across failed starts so the next lifecycle
+    // event is still observed while waiting to retry on the main thread.
+    VoiceProcessingAudioIODevice() {
+        AVAudioSession* session = [AVAudioSession sharedInstance];
+        auto* self = this;
+#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 270000
+        if (@available(iOS 27.0, *)) {
+            // Unlike the old interruption-end signal, this recommendation
+            // does not depend on the interrupting app sending an end event.
+            interruption_ = [[NSNotificationCenter defaultCenter]
+                addObserverForName:AVAudioSessionDidBecomeInactiveNotification
+                            object:session
+                             queue:[NSOperationQueue mainQueue]
+                        usingBlock:^(NSNotification* notification) {
+                          AVAudioSessionDeactivationContext* context =
+                              notification.userInfo[AVAudioSessionDeactivationContextKey];
+                          if (context && context.source == AVAudioSessionDeactivationSourceSystem) {
+                              ++self->interruptions_;
+                              self->active_ = false;
+                              self->recovery_.systemDeactivated();
+                              self->pauseUnit();
+                          }
+                        }];
+            resumption_ = [[NSNotificationCenter defaultCenter]
+                addObserverForName:AVAudioSessionResumptionRecommendationNotification
+                            object:session
+                             queue:[NSOperationQueue mainQueue]
+                        usingBlock:^(NSNotification* notification) {
+                          AVAudioSessionResumptionContext* context =
+                              notification.userInfo[AVAudioSessionResumptionContextKey];
+                          if (context)
+                              self->recovery_.ended(context.recommendation ==
+                                                    AVAudioSessionResumptionRecommendationShouldResume);
+                        }];
+        } else
+#endif
+        {
+            interruption_ = [[NSNotificationCenter defaultCenter]
+                addObserverForName:AVAudioSessionInterruptionNotification
+                            object:session
+                             queue:[NSOperationQueue mainQueue]
+                        usingBlock:^(NSNotification* notification) {
+                          auto type =
+                              [notification.userInfo[AVAudioSessionInterruptionTypeKey] unsignedIntegerValue];
+                          if (type == AVAudioSessionInterruptionTypeBegan) {
+                              ++self->interruptions_;
+                              self->active_ = false;
+                              const bool suspended =
+                                  [notification.userInfo[AVAudioSessionInterruptionWasSuspendedKey] boolValue];
+                              const auto state = [UIApplication sharedApplication].applicationState;
+                              self->recovery_.legacyInterruption(suspended, state == UIApplicationStateActive);
+                              self->pauseUnit();
+                          } else if (type == AVAudioSessionInterruptionTypeEnded) {
+                              auto flags = [notification.userInfo[AVAudioSessionInterruptionOptionKey]
+                                  unsignedIntegerValue];
+                              self->recovery_.ended((flags & AVAudioSessionInterruptionOptionShouldResume) != 0);
+                          }
+                        }];
+        }
+        routeObserver_ =
+            [[NSNotificationCenter defaultCenter] addObserverForName:AVAudioSessionRouteChangeNotification
+                                                              object:session
+                                                               queue:[NSOperationQueue mainQueue]
+                                                          usingBlock:^(NSNotification*) {
+                                                            self->updateRoute();
+                                                            const double liveRate =
+                                                                [AVAudioSession sharedInstance].sampleRate;
+                                                            if (self->running_ && liveRate > 0 &&
+                                                                std::abs(liveRate - self->rate_) > 1.0)
+                                                                self->needsRestart_ = true;
+                                                          }];
+        mediaReset_ = [[NSNotificationCenter defaultCenter]
+            addObserverForName:AVAudioSessionMediaServicesWereResetNotification
+                        object:session
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification*) {
+                      self->recovery_.requireUser();
+                      self->stop();
+                    }];
+        lifecycle_ = [[NSNotificationCenter defaultCenter]
+            addObserverForName:UIApplicationDidEnterBackgroundNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification*) {
+                      if (!self->options_.background)
+                          self->stop();
+                    }];
+        foreground_ = [[NSNotificationCenter defaultCenter]
+            addObserverForName:UIApplicationDidBecomeActiveNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification*) {
+                      self->recovery_.becameActive();
+                    }];
+    }
     ~VoiceProcessingAudioIODevice() override {
+        for (id observer in @[
+                 interruption_ ?: [NSNull null], resumption_ ?: [NSNull null], routeObserver_ ?: [NSNull null],
+                 mediaReset_ ?: [NSNull null], lifecycle_ ?: [NSNull null], foreground_ ?: [NSNull null]
+             ])
+            if (observer != [NSNull null])
+                [[NSNotificationCenter defaultCenter] removeObserver:observer];
         stop();
     }
     void start(const AudioOptions& options, AudioCallback callback) override {
@@ -48,7 +150,8 @@ class VoiceProcessingAudioIODevice final : public AudioPlatform {
         [session setPreferredSampleRate:options.force44100 ? 44100 : 48000 error:nil];
         [session setPreferredIOBufferDuration:0.01 error:nil];
         if (![session setActive:YES error:&error])
-            throw std::runtime_error("iPhone audio is busy. Finish the current call and reconnect.");
+            throw std::runtime_error("iPhone audio is busy. AudioWire will try again.");
+        active_ = true;
         rate_ = session.sampleRate > 0 ? session.sampleRate : 48000.0;
         const double duration = session.IOBufferDuration > 0 ? session.IOBufferDuration : 0.01;
         maxFrames_ = std::clamp(static_cast<int>(std::lround(rate_ * duration)), 128, 4096);
@@ -109,90 +212,24 @@ class VoiceProcessingAudioIODevice final : public AudioPlatform {
         running_ = true;
         require(AudioOutputUnitStart(unit_));
         updateRoute();
-        auto* self = this;
-        interruption_ = [[NSNotificationCenter defaultCenter]
-            addObserverForName:AVAudioSessionInterruptionNotification
-                        object:session
-                         queue:[NSOperationQueue mainQueue]
-                    usingBlock:^(NSNotification* notification) {
-                      auto type =
-                          [notification.userInfo[AVAudioSessionInterruptionTypeKey] unsignedIntegerValue];
-                      if (type == AVAudioSessionInterruptionTypeBegan) {
-                          self->interrupted_ = true;
-                          if (self->unit_)
-                              AudioOutputUnitStop(self->unit_);
-                      } else {
-                          auto flags = [notification.userInfo[AVAudioSessionInterruptionOptionKey]
-                              unsignedIntegerValue];
-                          if (flags & AVAudioSessionInterruptionOptionShouldResume) {
-                              [[AVAudioSession sharedInstance] setActive:YES error:nil];
-                              if (self->unit_)
-                                  AudioOutputUnitStart(self->unit_);
-                              self->interrupted_ = false;
-                          }
-                      }
-                    }];
-        routeObserver_ =
-            [[NSNotificationCenter defaultCenter] addObserverForName:AVAudioSessionRouteChangeNotification
-                                                              object:session
-                                                               queue:[NSOperationQueue mainQueue]
-                                                          usingBlock:^(NSNotification*) {
-                                                            self->updateRoute();
-                                                            const double liveRate =
-                                                                [AVAudioSession sharedInstance].sampleRate;
-                                                            if (liveRate > 0 &&
-                                                                std::abs(liveRate - self->rate_) > 1.0)
-                                                                self->needsRestart_ = true;
-                                                          }];
-        mediaReset_ = [[NSNotificationCenter defaultCenter]
-            addObserverForName:AVAudioSessionMediaServicesWereResetNotification
-                        object:session
-                         queue:[NSOperationQueue mainQueue]
-                    usingBlock:^(NSNotification*) {
-                      self->needsRestart_ = true;
-                    }];
-        lifecycle_ = [[NSNotificationCenter defaultCenter]
-            addObserverForName:UIApplicationDidEnterBackgroundNotification
-                        object:nil
-                         queue:[NSOperationQueue mainQueue]
-                    usingBlock:^(NSNotification*) {
-                      if (!self->options_.background) {
-                          self->interrupted_ = true;
-                          if (self->unit_)
-                              AudioOutputUnitStop(self->unit_);
-                      }
-                    }];
-        foreground_ = [[NSNotificationCenter defaultCenter]
-            addObserverForName:UIApplicationWillEnterForegroundNotification
-                        object:nil
-                         queue:[NSOperationQueue mainQueue]
-                    usingBlock:^(NSNotification*) {
-                      if (self->unit_ && self->interrupted_) {
-                          [[AVAudioSession sharedInstance] setActive:YES error:nil];
-                          AudioOutputUnitStart(self->unit_);
-                          self->interrupted_ = false;
-                      }
-                    }];
+        recovery_.started(PhoneAudioRecovery::Clock::now(), renders_, inputs_);
+        ++starts_;
         [UIDevice currentDevice].batteryMonitoringEnabled = YES;
     }
     void stop() override {
         running_ = false;
-        for (id observer in @[
-                 interruption_ ?: [NSNull null], routeObserver_ ?: [NSNull null],
-                 mediaReset_ ?: [NSNull null], lifecycle_ ?: [NSNull null], foreground_ ?: [NSNull null]
-             ])
-            if (observer != [NSNull null])
-                [[NSNotificationCenter defaultCenter] removeObserver:observer];
-        interruption_ = routeObserver_ = mediaReset_ = lifecycle_ = foreground_ = nil;
         if (unit_) {
             AudioOutputUnitStop(unit_);
             AudioUnitUninitialize(unit_);
             AudioComponentInstanceDispose(unit_);
             unit_ = nullptr;
         }
-        [[AVAudioSession sharedInstance] setActive:NO
-                                       withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
-                                             error:nil];
+        if (active_) {
+            active_ = false;
+            [[AVAudioSession sharedInstance] setActive:NO
+                                           withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
+                                                 error:nil];
+        }
     }
     double sampleRate() const override {
         return rate_;
@@ -204,10 +241,26 @@ class VoiceProcessingAudioIODevice final : public AudioPlatform {
         return hasMic_;
     }
     bool interrupted() const override {
-        return interrupted_;
+        return recovery_.paused();
     }
-    bool needsRestart() const override {
-        return needsRestart_.load();
+    bool canStart(bool allowBackground) const override {
+        return recovery_.canStart([UIApplication sharedApplication].applicationState == UIApplicationStateBackground,
+                                  allowBackground);
+    }
+    void resume() override {
+        recovery_.resume();
+    }
+    bool needsRestart() override {
+        if (!running_ || needsRestart_)
+            return true;
+        const auto stall = recovery_.poll(PhoneAudioRecovery::Clock::now(), renders_, inputs_, hasMic_);
+        if (stall == PhoneAudioRecovery::Stall::none)
+            return false;
+        if (stall == PhoneAudioRecovery::Stall::render)
+            ++renderStalls_;
+        else
+            ++micStalls_;
+        return true;
     }
     bool lowPower() const override {
         return [NSProcessInfo processInfo].lowPowerModeEnabled ||
@@ -218,11 +271,16 @@ class VoiceProcessingAudioIODevice final : public AudioPlatform {
         return level < 0 ? -1 : level * 100;
     }
     std::string status() const override {
-        return hasMic_ ? "iPhone microphone: " + std::to_string(inputErrors_.load()) + " input errors, " +
-                             std::to_string(missing_.load()) + " missing frames, " +
-                             std::to_string(discarded_.load()) + " discarded frames, " +
-                             std::to_string(overflow_.load()) + " overflow frames"
-                       : "Speaker mode ready. Enable microphone access in iPhone Settings for calls.";
+        const std::string capture =
+            hasMic_ ? "iPhone microphone: " + std::to_string(inputErrors_.load()) + " input errors, " +
+                          std::to_string(missing_.load()) + " missing frames, " +
+                          std::to_string(discarded_.load()) + " discarded frames, " +
+                          std::to_string(overflow_.load()) + " overflow frames"
+                    : "Speaker mode. Microphone off.";
+        return capture + "\nSince launch: " + std::to_string(starts_) + " audio starts, " +
+               std::to_string(interruptions_) + " interruptions, " + std::to_string(renderStalls_) +
+               " render stalls, " + std::to_string(micStalls_) + " input stalls" +
+               (interrupted() ? " (paused)" : "");
     }
     std::string route() const override {
         std::lock_guard<std::mutex> l(mutex_);
@@ -233,6 +291,10 @@ class VoiceProcessingAudioIODevice final : public AudioPlatform {
     }
 
   private:
+    void pauseUnit() {
+        if (running_.exchange(false) && unit_)
+            AudioOutputUnitStop(unit_);
+    }
     void updateRoute() {
         auto port = [AVAudioSession sharedInstance].currentRoute.outputs.firstObject;
         std::lock_guard<std::mutex> l(mutex_);
@@ -241,14 +303,15 @@ class VoiceProcessingAudioIODevice final : public AudioPlatform {
     static OSStatus inputCallback(void* context, AudioUnitRenderActionFlags* flags,
                                   const AudioTimeStamp* time, UInt32, UInt32 frames, AudioBufferList*) {
         auto* self = static_cast<VoiceProcessingAudioIODevice*>(context);
-        if (!self->running_ || self->interrupted_ || !self->hasMic_ || frames == 0 || frames > 4096)
+        if (!self->running_ || !self->hasMic_ || frames == 0 || frames > 4096)
             return noErr;
         AudioBufferList mic{};
         mic.mNumberBuffers = 1;
         mic.mBuffers[0] = {1, frames * static_cast<UInt32>(sizeof(float)), self->inputScratch_.data()};
-        if (AudioUnitRender(self->unit_, flags, time, 1, frames, &mic) == noErr)
+        if (AudioUnitRender(self->unit_, flags, time, 1, frames, &mic) == noErr) {
             self->overflow_ += frames - self->micRing_.write(self->inputScratch_.data(), frames);
-        else
+            self->inputs_.fetch_add(1, std::memory_order_relaxed);
+        } else
             self->inputErrors_.fetch_add(1, std::memory_order_relaxed);
         return noErr;
     }
@@ -258,7 +321,7 @@ class VoiceProcessingAudioIODevice final : public AudioPlatform {
         for (UInt32 i = 0; i < data->mNumberBuffers; ++i)
             if (data->mBuffers[i].mData)
                 std::memset(data->mBuffers[i].mData, 0, data->mBuffers[i].mDataByteSize);
-        if (!self->running_ || self->interrupted_ || frames == 0 || frames > 4096)
+        if (!self->running_ || frames == 0 || frames > 4096)
             return noErr;
         std::fill_n(self->mic_.data(), frames, 0.0f);
         if (self->hasMic_) {
@@ -273,6 +336,7 @@ class VoiceProcessingAudioIODevice final : public AudioPlatform {
         const float* input[] = {self->mic_.data()};
         float* output[] = {self->left_.data(), self->right_.data()};
         self->callback_(input, output, static_cast<int>(frames));
+        self->renders_.fetch_add(1, std::memory_order_relaxed);
         for (UInt32 b = 0; b < data->mNumberBuffers; ++b) {
             auto& buffer = data->mBuffers[b];
             auto* out = static_cast<float*>(buffer.mData);
@@ -291,14 +355,19 @@ class VoiceProcessingAudioIODevice final : public AudioPlatform {
     AudioUnit unit_ = nullptr;
     AudioRing<16384> micRing_;
     std::array<float, 4096> inputScratch_{}, mic_{}, left_{}, right_{};
-    std::atomic<bool> running_{false}, interrupted_{false}, needsRestart_{false};
+    std::atomic<bool> running_{false};
+    std::atomic<unsigned> renders_{0}, inputs_{0};
+    PhoneAudioRecovery recovery_;
+    unsigned starts_ = 0, interruptions_ = 0, renderStalls_ = 0, micStalls_ = 0;
+    bool active_ = false, needsRestart_ = false;
     std::atomic<int> maxFrames_{480};
     std::atomic<std::uint64_t> inputErrors_{0}, missing_{0}, discarded_{0}, overflow_{0};
     bool hasMic_ = false;
     double rate_ = 48000;
     mutable std::mutex mutex_;
     std::string route_ = "iPhone Speaker";
-    id interruption_ = nil, routeObserver_ = nil, mediaReset_ = nil, lifecycle_ = nil, foreground_ = nil;
+    id interruption_ = nil, resumption_ = nil, routeObserver_ = nil, mediaReset_ = nil, lifecycle_ = nil,
+       foreground_ = nil;
 };
 std::unique_ptr<AudioPlatform> makeAudioPlatform() {
     return std::make_unique<VoiceProcessingAudioIODevice>();

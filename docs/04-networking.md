@@ -84,6 +84,8 @@ Idle ──user taps PC──► Pairing ──ok──► Connected
 ```
 
 - Phone drives reconnection (it is the one that moves). The PC just keeps advertising and accepting.
+- The phone binds a new UDP socket for each handshake. With automatic reconnect enabled, three seconds without accepted PC audio data or three seconds of repeated UDP send failures trigger a retry, even if control messages still arrive. These media retries are limited to one per 15 seconds. Silent PC playback still sends audio blocks. Windows allows gaps in microphone packets while iOS has paused audio.
+- The encrypted control heartbeat has its own three-second timeout. Returning to the foreground advances a pending retry and leaves an explicit disconnect alone.
 - On PC resume from sleep: re-register mDNS, reopen sockets, keep the pair.
 - If the PC's IP changed (DHCP), mDNS finds it again; the device id, not the IP, identifies the pair.
 

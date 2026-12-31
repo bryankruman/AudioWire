@@ -149,11 +149,16 @@ Runtime::~Runtime() {
     finder_.reset();
     realtime_ = nullptr;
 }
-void Runtime::start() {
-    udp_ = std::make_unique<juce::DatagramSocket>(false);
-    if (!udp_->bindToPort(0))
+void Runtime::openAudioSocket() {
+    auto fresh = std::make_unique<juce::DatagramSocket>(false);
+    if (!fresh->bindToPort(0))
         throw std::runtime_error("AudioWire could not open the Wi-Fi connection");
+    voicePriority_.reset();
+    udp_ = std::move(fresh);
     udpPort_ = static_cast<uint16_t>(udp_->getBoundPort());
+}
+void Runtime::start() {
+    openAudioSocket();
     if (role_ == Role::pc) {
         listener_ = std::make_unique<juce::StreamingSocket>();
         if (!((persist_ && listener_->createListener(fixedPort)) || listener_->createListener(0)))
@@ -239,6 +244,18 @@ void Runtime::answerProbes() {
 void Runtime::searchAgain() {
     if (finder_)
         finder_->restart();
+}
+void Runtime::foregrounded() {
+    if (role_ != Role::phone)
+        return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    commands_.push_back([this] {
+        if (session_.state() != State::connected)
+            searchAgain();
+        // Only advance an existing retry. Never reconnect after Disconnect.
+        session_.networkAvailable(Session::Clock::now());
+    });
+    notify();
 }
 void Runtime::pairNew() {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -391,7 +408,8 @@ std::string Runtime::pairingUrl() const {
         return {};
     return "audiowire://pair?ip=" + ip + "&port=" + std::to_string(tcpPort_) + "&code=" + code_;
 }
-void Runtime::attachAudioInfo(double rate, int frames, bool mic, std::string status, std::string route) {
+void Runtime::attachAudioInfo(double rate, int frames, bool mic, std::string status, std::string route,
+                              bool started) {
     const bool changed = std::abs(rate_.exchange(rate) - rate) > 1;
     frames_ = std::clamp(frames, 1, 4096);
     const bool micChanged = micAvailable_.exchange(mic) != mic;
@@ -406,7 +424,22 @@ void Runtime::attachAudioInfo(double rate, int frames, bool mic, std::string sta
                 sendControl({ControlKind::driver, mic ? 1.0 : 0.0, {}});
             }
         });
-    if (changed)
+    if (role_ == Role::phone && (started || changed)) {
+        commands_.push_back([this, rate] {
+            const bool reset = transport_ && !disconnectRequested_;
+            if (reset)
+                detachAudio();
+            // No callback can reach this transport until it is published
+            // again. If setup throws, teardown will retire it instead.
+            phoneAudioStarting_ = false;
+            if (reset) {
+                transport_->resetPhoneAudio(rate);
+                gateMicrophone();
+                realtime_ = transport_.get();
+            }
+        });
+        notify();
+    } else if (changed)
         commands_.push_back([this] {
             if (session_.state() == State::connected)
                 teardown(true);
@@ -560,7 +593,7 @@ void Runtime::serverHandshake(std::unique_ptr<juce::StreamingSocket> socket) {
     if (pairing)
         keys_->put(id, pairKey);
     remember(peer);
-    sendJson(*socket, object({{"ready", true}, {"udp", udpPort_}, {"mic", micAvailable_.load()},
+    sendJson(*socket, object({{"ready", true}, {"udp", udpPort()}, {"mic", micAvailable_.load()},
                               {"diagnostics", true}}));
     establish(std::move(socket), peer, remoteUdp, deriveSessionKeys(pairKey, pcNonce, phoneNonce, Role::pc));
     sodium_memzero(pairKey.data(), 32);
@@ -576,6 +609,9 @@ void Runtime::clientHandshake(const Device& pc, const std::string& code) {
         throw std::runtime_error(
             "Couldn't reach your PC. Check that AudioWire is open on it and that your iPhone is on your "
             "home Wi-Fi.");
+    // iOS may invalidate a socket during suspension. Negotiate a fresh port
+    // before sending the hello, even when resuming a known pairing.
+    openAudioSocket();
     auto own = settings();
     const auto phoneNonce = randomKey();
     const bool pairing = !code.empty();
@@ -583,7 +619,7 @@ void Runtime::clientHandshake(const Device& pc, const std::string& code) {
                               {"type", pairing ? "pair" : "resume"},
                               {"id", str(own.id)},
                               {"name", str(own.name)},
-                              {"udp", udpPort_},
+                              {"udp", udpPort()},
                               {"nonce", str(hex(phoneNonce))}}));
     const auto response = readJson(*socket);
     auto pcId = string(response, "id");
@@ -657,8 +693,11 @@ void Runtime::establish(std::unique_ptr<juce::StreamingSocket> socket, const Dev
             auto b = audioSecure_->seal(PacketKind::audio, reinterpret_cast<const uint8_t*>(data),
                                         static_cast<size_t>(n));
             const auto size = static_cast<int>(b.size());
-            if (udp_->write(str(remote_.host), remotePort_, b.data(), size) != size)
+            const bool sent = udp_->write(str(remote_.host), remotePort_, b.data(), size) == size;
+            if (!sent)
                 ++sendFailures_;
+            if (role_ == Role::phone)
+                session_.audioSent(sent, Session::Clock::now());
         });
     transport_->setBufferMs(settings().bufferMs);
     applyPriority(settings().voicePriority);
@@ -697,10 +736,13 @@ void Runtime::establish(std::unique_ptr<juce::StreamingSocket> socket, const Dev
     } else
         sendControl({ControlKind::driver, micAvailable_ ? 1.0 : 0.0, {}});
 }
-void Runtime::teardown(bool retry) {
+void Runtime::detachAudio() {
     realtime_.store(nullptr);
     while (callbacks_.load())
         juce::Thread::sleep(1);
+}
+void Runtime::teardown(bool retry) {
+    detachAudio();
     disconnectRequested_ = false;
     transport_.reset();
     voicePriority_.reset();
@@ -994,9 +1036,9 @@ void Runtime::run() {
                     auto p = audioSecure_->open(receiveBuffer.data(), static_cast<size_t>(n));
                     if (p && p->kind == PacketKind::audio) {
                         ++packets_;
-                        transport_->receive(reinterpret_cast<const char*>(p->body.data()),
-                                            static_cast<int>(p->body.size()));
-                        session_.received(Session::Clock::now());
+                        if (transport_->receive(reinterpret_cast<const char*>(p->body.data()),
+                                                static_cast<int>(p->body.size())))
+                            session_.receivedAudio(Session::Clock::now());
                     } else
                         ++rejected_;
                 } else
@@ -1008,10 +1050,24 @@ void Runtime::run() {
                 lastPing_ = juce::Time::getMillisecondCounterHiRes();
                 sendControl({ControlKind::ping, lastPing_, {}});
             }
-            if (disconnectRequested_ && juce::Time::getMillisecondCounterHiRes() >= disconnectDeadline_)
-                teardown(false);
-            else if (session_.timedOut(Session::Clock::now()))
+            const auto now = Session::Clock::now();
+            if (disconnectRequested_) {
+                if (juce::Time::getMillisecondCounterHiRes() >= disconnectDeadline_)
+                    teardown(false);
+            } else if (session_.timedOut(now)) {
+                // Only authenticated control messages satisfy the heartbeat.
                 teardown(true);
+            } else if (role_ == Role::phone && session_.audioStalled(now) && now >= nextMediaRecovery_) {
+                // Only the phone initiates recovery. A paused phone legitimately
+                // stops sending microphone blocks while another app owns audio.
+                if (settings().autoConnect) {
+                    ++mediaReconnects_;
+                    nextMediaRecovery_ = now + std::chrono::seconds(15);
+                    teardown(true);
+                } else {
+                    nextMediaRecovery_ = now + std::chrono::seconds(1);
+                }
+            }
         } catch (const std::exception&) {
             teardown(!disconnectRequested_);
         }
@@ -1044,7 +1100,7 @@ void Runtime::process(const float* const* in, float* const* out, int n) {
         else
             return;
     callbacks_.fetch_add(1);
-    auto* transport = realtime_.load();
+    auto* transport = phoneAudioStarting_.load() ? nullptr : realtime_.load();
     if (transport) {
         const Mode mode = static_cast<Mode>(mode_.load());
         const bool send = role_ == Role::pc ? plays(mode) : (records(mode) && !mute_);
@@ -1112,6 +1168,7 @@ std::string Runtime::diagnostics() const {
            " ms\nLongest local network loop: " + std::to_string(s.longestNetworkLoopMs) +
            " ms, loops at least 20 ms: " + std::to_string(s.slowNetworkLoops) +
            "\nUDP send failures: " + std::to_string(s.sendFailures) +
+           "\nAudio stall reconnects since launch: " + std::to_string(mediaReconnects_.load()) +
            "\nWaits over 1 second: " + std::to_string(s.longInterruptions) +
            "\nSent input: " + sentLevels_.describe() +
            "\nDecoded: " + decodedLevels_.describe() +
@@ -1397,9 +1454,51 @@ int runNetworkTest() {
         require(waitFor([&] { return pc.snapshot().rejected > rejected; }) && connected(),
                 "unauthenticated UDP accepted or disconnected session");
         auto reconnectSettings = phone.settings();
+        // With automatic reconnect off, missing media cannot take down
+        // working controls or turn a foreground event into a new handshake.
+        const auto manualPort = phone.udpPort();
+        juce::Thread::sleep(3200);
+        phone.foregrounded();
+        phone.setControl({ControlKind::volume, 0.55, {}});
+        require(waitFor([&] { return std::abs(pc.snapshot().volume - 0.55f) < 0.001f; }) &&
+                    connected() && phone.udpPort() == manualPort && !phone.mediaReconnects_,
+                "media recovery ignored disabled auto-connect");
+        audio(20);
         reconnectSettings.autoConnect = true;
         phone.updateSettings(reconnectSettings);
         require(waitFor([&] { return phone.settings().autoConnect; }), "auto reconnect setting");
+        // A phone interruption stops its hardware callbacks. Windows keeps
+        // sending even in silence. Neither side should drop the control link.
+        const auto oldPort = phone.udpPort();
+        phone.setControl({ControlKind::mute, 1, {}});
+        require(waitFor([&] { return pc.snapshot().muted; }), "pre-interruption mute");
+        phone.process(fi, fo, 123); // leave partial blocks on both sides of the adapter
+        phone.beginPhoneAudioStart();
+        l.fill(0);
+        r.fill(0);
+        const auto until = Session::Clock::now() + std::chrono::milliseconds(3300);
+        while (Session::Clock::now() < until) {
+            pc.process(pi, po, 480);
+            juce::Thread::sleep(10);
+        }
+        require(connected() && phone.mediaReconnects_ == 0, "silent PC or paused phone forced reconnect");
+        phone.process(fi, fo, 480);
+        require(std::all_of(phoneL.begin(), phoneL.end(), [](float v) { return v == 0; }),
+                "old playback leaked during restart");
+        phone.attachAudioInfo(48000, 480, true, "Test audio", "Test route", true);
+        require(waitFor([&] { return !phone.phoneAudioStarting_ && phone.realtime_ && phone.gateFrames_ > 0; }),
+                "phone restart did not gate microphone");
+        const auto resumed = audio(80);
+        require(connected() && phone.udpPort() == oldPort && resumed.first > 1 && resumed.second < 0.01 &&
+                    pc.snapshot().muted && phone.snapshot().muted, "local resume lost playback or mute");
+        // Hold back actual PC audio, but keep exchanging encrypted controls.
+        require(waitFor([&] { return phone.mediaReconnects_ == 1; }), "live TCP hid missing UDP audio");
+        require(waitFor([&] { return connected() && phone.udpPort() != oldPort; }),
+                "audio stall did not negotiate a fresh socket");
+        require(waitFor([&] { return pc.snapshot().muted; }) && phone.snapshot().muted, "reconnect lost mute");
+        phone.setControl({ControlKind::mute, 0, {}});
+        auto recovered = audio(110);
+        require(recovered.first > 1 && recovered.second > 1, "audio did not recover after UDP stall");
         {
             std::lock_guard<std::mutex> l(pc.mutex_);
             pc.commands_.push_back([&pc] { pc.teardown(true); });
@@ -1407,6 +1506,7 @@ int runNetworkTest() {
         }
         require(waitFor([&] { return phone.snapshot().state == State::reconnecting; }),
                 "loss did not enter reconnect state");
+        phone.foregrounded();
         pc.process(pi, po, 480);
         require(std::all_of(pcOut.begin(), pcOut.end(), [](float v) { return v == 0; }),
                 "disconnected audio not silent");
@@ -1418,6 +1518,9 @@ int runNetworkTest() {
                 "explicit disconnect failed");
         require(!phone.snapshot().canSendDiagnostics && pc.receivedDiagnostics() == both,
                 "offline diagnostics state");
+        phone.foregrounded();
+        juce::Thread::sleep(100);
+        require(phone.snapshot().state == State::idle, "foreground undid explicit disconnect");
         phone.connect(host, "");
         require(waitFor(connected), "authenticated reconnect failed");
         phone.sendDiagnostics();
@@ -1436,7 +1539,7 @@ int runNetworkTest() {
         require(pc.receivedDiagnostics().empty(), "forget retained diagnostics");
         std::cout << "PASS: routed discovery, aborted PAKE attempt limit, wrong code, replaced/expired in-flight codes, single phone, mutual pairing, encrypted "
                      "controls and bidirectional UDP Opus, fragmented frames, report transfer and receipt, settings gate, live mute/unmute, "
-                     "spoof rejection, disconnect, "
+                     "spoof rejection, paused callbacks, silent PC, UDP stall recovery, disconnect, "
                      "stored-key and automatic reconnect, forget\n";
         return 0;
     } catch (const std::exception& e) {

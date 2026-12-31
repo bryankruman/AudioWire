@@ -26,6 +26,12 @@ A normal Windows input device requires the AudioWire kernel driver. Source code 
 
 If the phone's microphone permission was declined, enable it in iPhone Settings and select microphone or speakerphone mode again.
 
+## Sound stops after switching apps or locking the iPhone
+
+Check **Keep playing in the background** and **Reconnect automatically** in AudioWire settings. Another app using the microphone or camera can interrupt AudioWire even when background playback is enabled. Finish using the other app and return to AudioWire. If the phone shows **iPhone audio paused**, tap **Resume audio**. You can keep the existing pairing.
+
+If the sound stops again, send diagnostics after the interruption and note which direction stopped. Compare the phone's counters before and after the event. **Interruptions** count system notices. **Render stalls** and **input stalls** count missing audio callbacks. **Audio stall reconnects** count attempts to recover missing PC audio packets or repeated send errors. These counters persist across reconnects until the app quits. An increase in audio starts alone can also come from a mode or route change.
+
 ## Audio breaks up
 
 Prefer a strong 5 GHz network. Start with Balanced quality. Increase the latency/stability reserve in Settings if needed; it moves in steps of 5 ms from 10 ms, and all the way left is automatic. Max quality sends PCM and needs more bandwidth. Low-power or hot iPhones use the voice preset.

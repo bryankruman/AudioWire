@@ -143,7 +143,7 @@ std::unique_ptr<Discovery> makeDiscovery() {
     return std::make_unique<NwBrowserDiscovery>();
 }
 std::shared_ptr<void> prioritizeVoice(int socket, const std::string&, std::uint16_t) {
-    // The UDP socket survives reconnects and live changes to the priority setting.
+    // Runtime releases this override before replacing the socket on reconnect.
     const int voice = NET_SERVICE_TYPE_VO;
     if (setsockopt(socket, SOL_SOCKET, SO_NET_SERVICE_TYPE, &voice, sizeof(voice)) != 0)
         return {};

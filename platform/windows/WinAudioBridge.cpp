@@ -259,7 +259,8 @@ class WinAudioBridge final : public AudioPlatform {
             if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
                                         IID_PPV_ARGS(&enumerator)))) {
                 captureReport("Windows audio is unavailable. Open Windows Sound settings.");
-                break;
+                juce::Thread::sleep(1000);
+                continue;
             }
             if (auto awSpeaker = findAudioWire(enumerator.Get(), eRender)) {
                 std::lock_guard<std::mutex> l(mutex_);
@@ -320,8 +321,11 @@ class WinAudioBridge final : public AudioPlatform {
                     CloseHandle(wakeEvent);
                     wakeEvent = nullptr;
                     client.Reset();
-                    if (SUCCEEDED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
-                                                   reinterpret_cast<void**>(client.GetAddressOf()))))
+                    // Retain a failed reactivation result. The initial Initialize
+                    // can succeed even when SetEventHandle failed.
+                    hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
+                                          reinterpret_cast<void**>(client.GetAddressOf()));
+                    if (SUCCEEDED(hr))
                         hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 200000, 0,
                                                 format, nullptr);
                 }
@@ -399,8 +403,7 @@ class WinAudioBridge final : public AudioPlatform {
                         }
                     } else
                         speaker_.droppedFrames += count;
-                    reader->ReleaseBuffer(count);
-                    if (FAILED(reader->GetNextPacketSize(&frames))) {
+                    if (FAILED(reader->ReleaseBuffer(count)) || FAILED(reader->GetNextPacketSize(&frames))) {
                         healthy = false;
                         break;
                     }
