@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <windows.h>
+#include <cfgmgr32.h>
 #include <iostream>
 #include <newdev.h>
 #include <optional>
@@ -79,6 +80,44 @@ static bool isInstalled() {
         found = isAudioWire(set, device);
     SetupDiDestroyDeviceInfoList(set);
     return found;
+}
+// SetupAPI can bind an INF successfully even when Code Integrity rejects its image.
+// Query fresh, present devices after the audio services have been restored.
+static int verifyStarted() {
+    ULONG problem = 0;
+    for (int attempt = 0; attempt <= 50; ++attempt) {
+        if (attempt)
+            Sleep(100);
+        HDEVINFO set = SetupDiGetClassDevsW(&media, nullptr, nullptr, DIGCF_PRESENT);
+        if (set == INVALID_HANDLE_VALUE)
+            return static_cast<int>(GetLastError());
+        SP_DEVINFO_DATA device{};
+        device.cbSize = sizeof(device);
+        bool found = false, started = true;
+        for (DWORD i = 0; SetupDiEnumDeviceInfo(set, i, &device); ++i) {
+            if (!isAudioWire(set, device))
+                continue;
+            found = true;
+            ULONG status = 0;
+            problem = 0;
+            if (CM_Get_DevNode_Status(&status, &problem, device.DevInst, 0) != CR_SUCCESS ||
+                !(status & DN_STARTED) || (status & DN_HAS_PROBLEM)) {
+                started = false;
+                break;
+            }
+        }
+        const auto error = GetLastError();
+        SetupDiDestroyDeviceInfoList(set);
+        if (started && error != ERROR_NO_MORE_ITEMS)
+            return static_cast<int>(error);
+        if (found && started)
+            return 0;
+    }
+    std::wcerr << L"Windows did not start the AudioWire driver. Check Device Manager";
+    if (problem)
+        std::wcerr << L" (Code " << problem << L")";
+    std::wcerr << L".\n";
+    return ERROR_SERVICE_NOT_ACTIVE;
 }
 static int install(const std::wstring& inf) {
     BOOL reboot = FALSE;
@@ -213,7 +252,9 @@ int wmain(int argc, wchar_t** argv) {
         WCHAR path[32768];
         if (!GetFullPathNameW(argv[2], 32768, path, nullptr))
             return static_cast<int>(GetLastError());
-        return install(path);
+        const int result = install(path);
+        // Preserve genuine restart requests (3010) and installation errors.
+        return result == 0 ? verifyStarted() : result;
     }
     return 2;
 }

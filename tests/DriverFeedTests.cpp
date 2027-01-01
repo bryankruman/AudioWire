@@ -132,11 +132,14 @@ NTSTATUS write(PDEVICE_OBJECT device, short value) {
         sample = value;
     return send(device, IRP_MJ_DEVICE_CONTROL, IOCTL_AUDIOWIRE_WRITE, &block, sizeof(block));
 }
-unsigned int queued(PDEVICE_OBJECT device) {
+AW_STATS statistics(PDEVICE_OBJECT device) {
     AW_STATS stats{};
     check(NT_SUCCESS(send(device, IRP_MJ_DEVICE_CONTROL, IOCTL_AUDIOWIRE_STATS, &stats, 0, sizeof(stats))),
           "statistics can be read");
-    return stats.queued;
+    return stats;
+}
+unsigned int queued(PDEVICE_OBJECT device) {
+    return statistics(device).queued;
 }
 short read() {
     WAVEFORMATEXTENSIBLE format{};
@@ -167,6 +170,21 @@ int main() {
     check(open(first) == STATUS_SHARING_VIOLATION, "only one program can feed the microphone");
     check(NT_SUCCESS(write(first, 1000)) && NT_SUCCESS(write(first, 1000)), "audio is accepted");
     check(queued(first) == 960 && read() == 1000, "audio reaches the microphone");
+    // The Windows app continues feeding silence when nothing is recording.
+    // Contrast steady capture with a consumer that stops after it was primed.
+    const auto before = statistics(first);
+    for (int tick = 0; tick < 1000; ++tick)
+        check(NT_SUCCESS(write(first, 1000)) && read() == 1000, "continuous microphone audio");
+    const auto active = statistics(first);
+    check(active.overruns == before.overruns && active.underruns == before.underruns,
+          "matched clocks have no microphone overruns or underruns");
+    for (int tick = 0; tick < 1000; ++tick)
+        check(NT_SUCCESS(write(first, 0)), "idle writer");
+    const auto idle = statistics(first);
+    check(idle.overruns > active.overruns && idle.queued <= 2880, "idle trims counted after capture stops");
+    std::printf("10 s microphone overrun deltas: active %llu, idle after recording %llu\n",
+                static_cast<unsigned long long>(active.overruns - before.overruns),
+                static_cast<unsigned long long>(idle.overruns - active.overruns));
     DEVICE_OBJECT adapter{0, FILE_DEVICE_KS, nullptr, 0, false};
     send(&adapter, IRP_MJ_CREATE);
     send(&adapter, IRP_MJ_DEVICE_CONTROL);

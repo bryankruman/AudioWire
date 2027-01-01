@@ -127,6 +127,34 @@ float sample(const BYTE* p, int bits, bool floating) {
     }
     return 0;
 }
+// WASAPI packets need not represent a whole number of 48 kHz samples.
+// Keep the unconsumed tail for the next packet instead of rounding down
+// independently at every boundary.
+struct CaptureConverter {
+    juce::LagrangeInterpolator interpolator[2];
+    std::array<float, 16384> raw[2], converted[2];
+    int pending = 0;
+
+    template <typename Write>
+    void push(double ratio, int frames, Write write) {
+        pending += frames;
+        int offset = 0;
+        // Leave one input sample for fractional phase at the next boundary.
+        while (pending > 1) {
+            const int out = std::min(16384, static_cast<int>((pending - 1) / ratio));
+            if (!out)
+                break;
+            int used = 0;
+            for (int ch = 0; ch < 2; ++ch)
+                used = interpolator[ch].process(ratio, raw[ch].data() + offset, converted[ch].data(), out);
+            write(converted[0].data(), converted[1].data(), out);
+            offset += used;
+            pending -= used;
+        }
+        for (auto& channel : raw)
+            std::memmove(channel.data(), channel.data() + offset, pending * sizeof(float));
+    }
+};
 } // namespace
 class WinAudioBridge final : public AudioPlatform {
   public:
@@ -177,6 +205,7 @@ class WinAudioBridge final : public AudioPlatform {
                std::to_string(speaker_.empty.load()) + " empty ticks, " +
                std::to_string(speaker_.partial.load()) + " partial ticks, " +
                std::to_string(speaker_.trims.load()) + " trims, " +
+               std::to_string(speaker_.corrections.load()) + " single-frame clock corrections, " +
                std::to_string(speaker_.droppedFrames.load()) + " dropped frames, " +
                std::to_string(speaker_.discontinuities.load()) + " WASAPI discontinuities)" +
                (driverActive_.load() ? " (mic driver: " + std::to_string(micMs) +
@@ -343,9 +372,7 @@ class WinAudioBridge final : public AudioPlatform {
             }
             captureReport("");
             captureReady_ = true;
-            juce::LagrangeInterpolator interpolate[2];
-            std::array<float, 16384> raw[2];
-            std::array<float, 16384> converted[2];
+            CaptureConverter converter;
             bool healthy = true;
             auto lastDefaultCheck = std::chrono::steady_clock::now();
             while (running_ && healthy) {
@@ -381,10 +408,11 @@ class WinAudioBridge final : public AudioPlatform {
                     }
                     if (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY)
                         ++speaker_.discontinuities;
-                    if (count <= 8192 && channels > 0) {
+                    if (count <= 8192 && channels > 0 && ratio > 0 &&
+                        count + converter.pending <= converter.raw[0].size()) {
                         for (UINT i = 0; i < count; ++i)
                             for (int ch = 0; ch < 2; ++ch)
-                                raw[ch][i] =
+                                converter.raw[ch][converter.pending + i] =
                                     (flags & AUDCLNT_BUFFERFLAGS_SILENT)
                                         ? 0
                                         : sample(data + (i * channels +
@@ -392,14 +420,11 @@ class WinAudioBridge final : public AudioPlatform {
                                                             (bits / 8),
                                                  bits, floating);
                         if (std::abs(ratio - 1.0) < 0.0001) {
-                            speaker_.write(raw[0].data(), raw[1].data(), count);
+                            speaker_.write(converter.raw[0].data(), converter.raw[1].data(), count);
                         } else {
-                            const int out = std::min(16380, static_cast<int>(count / ratio));
-                            for (int ch = 0; ch < 2; ++ch) {
-                                interpolate[ch].process(ratio, raw[ch].data(), converted[ch].data(), out,
-                                                        static_cast<int>(count), 0);
-                            }
-                            speaker_.write(converted[0].data(), converted[1].data(), out);
+                            converter.push(ratio, count, [this](const float* l, const float* r, int n) {
+                                speaker_.write(l, r, n);
+                            });
                         }
                     } else
                         speaker_.droppedFrames += count;
@@ -605,6 +630,32 @@ class WinAudioBridge final : public AudioPlatform {
     std::wstring speakerId_, micId_;
 };
 int runAudioTest() {
+    for (int hz : {8000, 24000, 44100, 88200, 96000, 192000}) {
+        auto converter = std::make_unique<CaptureConverter>();
+        const double ratio = hz / 48000.;
+        int received = 0, sent = 0, packet = 0;
+        bool continuous = true;
+        while (sent < hz * 3) {
+            const int n = std::min(hz * 3 - sent, packet++ % 2 ? 512 : 137);
+            for (int i = 0; i < n; ++i) {
+                const float v = static_cast<float>(std::sin((sent + i) * 440 * 6.283185307179586 / hz));
+                converter->raw[0][converter->pending + i] = v;
+                converter->raw[1][converter->pending + i] = -v;
+            }
+            converter->push(ratio, n, [&](const float* l, const float* r, int count) {
+                for (int i = 0; i < count; ++i, ++received) {
+                    const double expected = std::sin((received * ratio - 2) * 440 * 6.283185307179586 / hz);
+                    if (received > 30 && (std::abs(l[i] - expected) > .002 || l[i] != -r[i]))
+                        continuous = false;
+                }
+            });
+            sent += n;
+        }
+        if (!continuous || std::abs(received - 144000) > 12) {
+            std::cerr << "FAIL: capture conversion at " << hz << " Hz produced " << received << " frames\n";
+            return 1;
+        }
+    }
     auto audio = std::make_unique<WinAudioBridge>();
     AudioOptions options;
     options.feedMicrophone = false;

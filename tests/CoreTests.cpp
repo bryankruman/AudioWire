@@ -240,6 +240,40 @@ void captureTests() {
     check(peak.peak == 1.25f && peak.aboveFullScale == 2, "count signed overshoots on both channels");
     peak.reset();
     check(peak.peak == 0 && peak.aboveFullScale == 0, "session peak reset");
+    OutputLimiter limiter;
+    float* channels[] = {a, b};
+    limiter.process(channels, 2, 3, .5f, 48000);
+    check(a[1] == .5f && b[0] == .625f, "volume applied before limiting");
+    a[0] = -2.f;
+    b[0] = 1.f;
+    limiter.process(channels, 2, 3, 1.f, 48000);
+    check(a[0] < -.99f && a[0] >= -1.f && a[0] == -2 * b[0], "first-frame stereo peak");
+    limiter.reset();
+    a[0] = .5f;
+    a[1] = 1.6f;
+    a[2] = -2.f;
+    limiter.process(channels, 2, 3, 1.f, 24000);
+    check(a[0] > .25f && a[0] < .5f && a[1] <= 1.f && a[2] >= -1.f, "ramp before peaks");
+    limiter.process(channels, 2, 3, 0.f, 24000);
+    check(a[0] == 0 && b[0] == 0, "immediate mute while limiting");
+    for (int i = 0; i < 100; ++i) {
+        left.fill(.5f);
+        float* mono[] = {left.data()};
+        limiter.process(mono, 1, 480, 1.f, 48000);
+    }
+    check(left.back() > .499f, "release gain on quiet microphone audio");
+
+    // Windows capture and the PC timer have independent clocks. At 100 ppm,
+    // the producer gains or loses one sample roughly every 21 audio ticks.
+    for (int drift : {-1, 1}) {
+        capture->reset();
+        write(480);
+        for (int tick = 1; tick <= 36000; ++tick) {
+            write(480 + (tick % 21 == 0 ? drift : 0));
+            read();
+        }
+        check(!capture->empty && !capture->partial && !capture->trims, "capture clock drift");
+    }
 }
 void ringTests() {
     AudioRing<8> ring;

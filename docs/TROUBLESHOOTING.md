@@ -44,6 +44,10 @@ Prefer a strong 5 GHz network. Start with Balanced quality. Increase the latency
 
 Compare changes during active playback. The capture counters start when the audio device starts. Network and peak counters restart with each connection.
 
+**Decoded** measures the signal before volume and limiting. Compressed audio can overshoot even if the original signal stayed within range. Check **Output before device conversion** for any samples still above full scale. The limiter uses one gain for both channels and does not add another audio block.
+
+On Windows, individual clock corrections are normal. They compensate for small differences between the capture device and the app timer. Look for empty ticks, partial ticks and large trims during continuous sound. Microphone overruns can accumulate when a recorder stops reading but AudioWire keeps feeding the driver. Compare two snapshots while the same recording is running.
+
 - **PC sound on the iPhone** — Check the Windows speaker ring for empty or partial ticks, dropped frames and WASAPI discontinuities. The phone can receive a valid packet containing silence. A player stopping can also empty the ring.
 - **iPhone microphone on the PC** — Check the iPhone for missing or discarded frames and input errors, then check Windows playback stops and microphone driver counters.
 - **Either direction** — Compare the longest packet wait with the local network loop and audio callback delays on each device. A long wait can include time the app itself was unable to send or read. Playback dropouts count receiver stops. They miss silence inserted before transmission. Samples above full scale flag possible overload, which sounds harsh on loud peaks.

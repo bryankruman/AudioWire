@@ -30,7 +30,9 @@ Settings Settings::load() {
     s.notifications = root.getProperty("notifications", true);
     s.autoConnect = root.getProperty("autoConnect", true);
     s.autoRevert = root.getProperty("autoRevert", true);
-    s.voicePriority = root.getProperty("voicePriority", true);
+    // Earlier versions saved true even when the user never touched the switch.
+    // Start those installations on ordinary traffic too. Only a new opt-in persists.
+    s.voicePriority = root.getProperty("voicePriorityOptIn", false);
     s.bufferMs = juce::jlimit(0, 100, static_cast<int>(root.getProperty("bufferMs", 0)));
     if (auto* list = root.getProperty("paired", juce::var()).getArray())
         for (auto& item : *list) {
@@ -58,7 +60,7 @@ void Settings::save() const {
     o->setProperty("notifications", notifications);
     o->setProperty("autoConnect", autoConnect);
     o->setProperty("autoRevert", autoRevert);
-    o->setProperty("voicePriority", voicePriority);
+    o->setProperty("voicePriorityOptIn", voicePriority);
     o->setProperty("bufferMs", bufferMs);
     juce::Array<juce::var> list;
     for (auto& d : paired) {

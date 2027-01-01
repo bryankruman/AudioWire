@@ -434,6 +434,7 @@ void Runtime::attachAudioInfo(double rate, int frames, bool mic, std::string sta
             phoneAudioStarting_ = false;
             if (reset) {
                 transport_->resetPhoneAudio(rate);
+                limiter_.reset();
                 gateMicrophone();
                 realtime_ = transport_.get();
             }
@@ -710,6 +711,7 @@ void Runtime::establish(std::unique_ptr<juce::StreamingSocket> socket, const Dev
     sentLevels_.reset();
     decodedLevels_.reset();
     outputLevels_.reset();
+    limiter_.reset();
     transport_->start();
     gateFrames_ = static_cast<int>(rate_.load() / 2);
     realtime_.store(transport_.get());
@@ -1131,16 +1133,14 @@ void Runtime::process(const float* const* in, float* const* out, int n) {
         sentLevels_.observe(input, role_ == Role::pc ? 2 : 1, n);
         transport->process(input, out, n);
         decodedLevels_.observe(out, outputs, n);
+        const bool receive = role_ == Role::pc ? (records(mode) && !mute_) : plays(mode);
+        const float volume = role_ == Role::phone ? volume_.load() : 1.f;
+        limiter_.process(out, outputs, n, receive ? volume : 0.f, rate_.load());
         float a = 0, b = 0;
         for (int i = 0; i < n; ++i) {
             a = std::max(a, std::abs(input[0][i]));
-            for (int ch = 0; ch < outputs; ++ch) {
-                if (!out[ch])
-                    continue;
-                const bool receive = role_ == Role::pc ? (records(mode) && !mute_) : plays(mode);
-                out[ch][i] *= receive ? (role_ == Role::phone ? volume_.load() : 1.0f) : 0.0f;
+            for (int ch = 0; ch < outputs; ++ch)
                 b = std::max(b, std::abs(out[ch][i]));
-            }
         }
         outputLevels_.observe(out, outputs, n);
         inputMeter_ = a;
@@ -1210,6 +1210,7 @@ int runNetworkTest() {
         require(reserveStep(0) == 0 && reserveStep(5) == 10 && reserveStep(81) == 80 && reserveStep(100) == 100,
                 "latency slider positions");
         Settings settings;
+        require(!settings.voicePriority, "new devices must use ordinary Wi-Fi traffic");
         settings.id = randomId();
         settings.name = "Network test PC";
         settings.mode = settings.audio.mode = Mode::speaker;

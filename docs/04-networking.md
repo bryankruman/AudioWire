@@ -56,7 +56,7 @@ Inherited from SonoBus/AOO, configured for one peer:
 | Phone→PC bitrate | 48 kb/s mono voice ("Balanced"); 64 kb/s ("High") | preset |
 | Jitter buffer | AOO auto mode (`AutoNetBufferMode::AutoFull` equivalent) starting at 40 ms. Changing it restarts the stream, which is heard, so it grows only for losses a larger buffer would have prevented and shrinks only while nothing is playing (`core/Transport.cpp`) | "Advanced → Latency vs stability" slider, default Auto |
 | Packet loss handling | Opus PLC (built in) + AOO resend window for control messages | no |
-| Wi-Fi priority | On by default. Each device requests priority for its outgoing audio via qWAVE on Windows or `SO_NET_SERVICE_TYPE` on iPhone. The network decides how to treat the request. | Settings → Wi-Fi voice priority |
+| Wi-Fi priority | Off on new installations and on upgrade from the default-on version. Each device can opt in independently via qWAVE on Windows or `SO_NET_SERVICE_TYPE` on iPhone. The network decides how to treat the request. | Settings → Wi-Fi voice priority |
 | Clock drift | AOO dynamic resampling. The phone stages microphone and speaker samples separately in 10 ms blocks so iOS callback changes preserve the timing seen by AOO. | no |
 
 Automatic starts at 40 ms. Two waits within 90 seconds can raise the target above 80 ms, up to 200 ms. Larger reserves trade latency for fewer interruptions. Fixed values are rounded up to whole 10 ms codec blocks. Diagnostics count longer interruptions even when the reserve cannot cover them.

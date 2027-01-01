@@ -51,18 +51,22 @@ struct Scenario {
     std::function<double(double ms, Random&)> pcAudioLate, pcNetworkBusy;
     bool changeSlice = false;
     float amplitude = 0.3f;
+    Quality quality = Quality::balanced;
+    int phoneRate = 48000;
 };
 struct Result {
     int gaps = 0, skips = 0, resizes = 0, finalBuffer = 0, maxBuffer = 0;
     double silentMs = 0, delayMs = 0;
-    std::uint64_t lost = 0, micStops = 0, interruptions = 0, over = 0, overAt80 = 0, micOver = 0;
+    std::uint64_t lost = 0, micStops = 0, interruptions = 0, over = 0, micOver = 0;
     int micSilentBlocks = 0, longestWait = 0;
-    float peak = 0, micPeak = 0;
+    float peak = 0, micPeak = 0, outputPeak = 0, micOutputPeak = 0;
+    std::uint64_t outputOver = 0;
 };
 // The tone is a sine on the left and a cosine on the right, so its loudness is
 // constant and its phase moves evenly: silence and skipped audio both stand out.
 class Listener {
   public:
+    explicit Listener(int hz) : sampleRate(hz) {}
     void hear(float l, float r, double nowMs) {
         ++sample_;
         const double level = std::hypot(l, r);
@@ -71,7 +75,7 @@ class Listener {
             heard_ = !silent;
             return;
         }
-        if (sample_ < rate * 3) // Let the connection settle first.
+        if (sample_ < sampleRate * 3) // Let the connection settle first.
             return;
         if (silent) {
             ++silentSamples;
@@ -82,12 +86,12 @@ class Listener {
         if (loud && wasLoud_) {
             double step = phase - lastPhase_;
             step -= 2 * pi * std::round(step / (2 * pi));
-            if (std::abs(step - 2 * pi * 500 / rate) > 0.35)
+            if (std::abs(step - 2 * pi * 500 / sampleRate) > 0.35)
                 event(skips);
             turned_ += step;
-            if (++turns_ == 480) {
+            if (++turns_ == sampleRate / 100) {
                 const double age = std::fmod(
-                    nowMs - 5 - (turned_ / turns_ * rate / (2 * pi) - lowHz) / spanHz * 1000 + 2000, 1000);
+                    nowMs - 5 - (turned_ / turns_ * sampleRate / (2 * pi) - lowHz) / spanHz * 1000 + 2000, 1000);
                 delays.push_back(age);
                 turned_ = 0;
                 turns_ = 0;
@@ -106,11 +110,12 @@ class Listener {
   private:
     // Trouble within 100 ms of earlier trouble is heard as one glitch.
     void event(int& counter) {
-        if (sample_ - lastEvent_ > rate / 10)
+        if (sample_ - lastEvent_ > sampleRate / 10)
             ++counter;
         lastEvent_ = sample_;
     }
     bool heard_ = false, wasLoud_ = false;
+    const int sampleRate;
     double lastPhase_ = 0, turned_ = 0;
     int turns_ = 0;
     std::int64_t sample_ = 0, lastEvent_ = -1000000;
@@ -135,18 +140,19 @@ Result run(const Scenario& sc, double minutes, int bufferMs) {
         last = std::max(last, now + d);
         queue.push_back({last, std::vector<char>(b, b + n)});
     };
-    Transport pc(Role::pc, Quality::balanced, rate, 480,
+    Transport pc(Role::pc, sc.quality, rate, 480,
                  [&](const char* b, int n) { post(toPhone, lastToPhone, b, n); });
-    Transport phone(Role::phone, Quality::balanced, rate, sc.phoneFrames,
+    Transport phone(Role::phone, sc.quality, sc.phoneRate, sc.phoneFrames,
                     [&](const char* b, int n) { post(toPc, lastToPc, b, n); });
     pc.setBufferMs(bufferMs);
     phone.setBufferMs(bufferMs);
     pc.start();
     phone.start();
-    Listener ear;
+    Listener ear(sc.phoneRate);
     Result result;
     int pf = sc.phoneFrames;
-    PeakStats decoded, attenuated, micDecoded;
+    PeakStats decoded, micDecoded, output, micOutput;
+    OutputLimiter speakerLimit, micLimit;
     std::int64_t recorded = 0;
     std::vector<float> l(480), r(480), toPcAudio(480), mic(pf), outL(pf), outR(pf);
     const float *pcIn[] = {l.data(), r.data()}, *phoneIn[] = {mic.data()};
@@ -176,6 +182,8 @@ Result run(const Scenario& sc, double minutes, int bufferMs) {
             pc.process(pcIn, pcOut, 480, oscTime(now));
             if (now > 3000 && (sc.changeSlice || sc.amplitude > .3f)) {
                 micDecoded.observe(pcOut, 1, 480);
+                micLimit.process(pcOut, 1, 480, 1.f, rate);
+                micOutput.observe(pcOut, 1, 480);
                 if (std::none_of(toPcAudio.begin(), toPcAudio.end(), [](float v) { return std::abs(v) > .05f; }))
                     ++result.micSilentBlocks;
             }
@@ -186,18 +194,16 @@ Result run(const Scenario& sc, double minutes, int bufferMs) {
                 pf = 480;
             if (sc.changeSlice || sc.amplitude > .3f)
                 for (int i = 0; i < pf; ++i, ++recorded)
-                    mic[i] = sc.amplitude * static_cast<float>(std::sin(2 * pi * 440 * recorded / rate));
+                    mic[i] = sc.amplitude * static_cast<float>(std::sin(2 * pi * 440 * recorded / sc.phoneRate));
             phone.process(phoneIn, phoneOut, pf, oscTime(now));
-            for (int i = 0; i < pf; ++i)
-                ear.hear(outL[i], outR[i], now + i / rate * 1000);
             if (sc.amplitude > .3f && now > 3000) {
                 decoded.observe(phoneOut, 2, pf);
-                for (auto* channel : phoneOut)
-                    for (int i = 0; i < pf; ++i)
-                        channel[i] *= .8f;
-                attenuated.observe(phoneOut, 2, pf);
+                speakerLimit.process(phoneOut, 2, pf, 1.f, sc.phoneRate);
+                output.observe(phoneOut, 2, pf);
             }
-            phoneAt += pf / rate * 1000 / (1 + sc.phoneClockPpm / 1e6);
+            for (int i = 0; i < pf; ++i)
+                ear.hear(outL[i], outR[i], now + i * 1000.0 / sc.phoneRate);
+            phoneAt += pf * 1000.0 / sc.phoneRate / (1 + sc.phoneClockPpm / 1e6);
         } else if (now == pcNetworkAt) {
             deliver(toPc, pc);
             pc.sendPending();
@@ -215,7 +221,7 @@ Result run(const Scenario& sc, double minutes, int bufferMs) {
     }
     result.gaps = ear.gaps;
     result.skips = ear.skips;
-    result.silentMs = static_cast<double>(ear.silentSamples) / rate * 1000;
+    result.silentMs = static_cast<double>(ear.silentSamples) / sc.phoneRate * 1000;
     result.lost = phone.lostBlocks();
     result.micStops = pc.dropouts();
     result.longestWait = phone.longestWaitMs();
@@ -224,7 +230,9 @@ Result run(const Scenario& sc, double minutes, int bufferMs) {
     result.micPeak = micDecoded.peak;
     result.over = decoded.aboveFullScale;
     result.micOver = micDecoded.aboveFullScale;
-    result.overAt80 = attenuated.aboveFullScale;
+    result.outputPeak = output.peak;
+    result.micOutputPeak = micOutput.peak;
+    result.outputOver = output.aboveFullScale + micOutput.aboveFullScale;
     if (!ear.delays.empty()) {
         auto middle = ear.delays.begin() + static_cast<std::ptrdiff_t>(ear.delays.size() / 2);
         std::nth_element(ear.delays.begin(), middle, ear.delays.end());
@@ -373,6 +381,13 @@ int main(int argc, char** argv) {
         {"clocks: phone 100 ppm slow", 0, clean, 480, -100},
         {"phone: change from 512 to 480", 0, clean, 512, 0, {}, {}, true},
         {"levels: full scale", 0, clean, 480, 0, {}, {}, false, 1.f},
+        {"levels: high", 0, clean, 480, 0, {}, {}, false, 1.f, Quality::high},
+        {"levels: maximum", 0, clean, 480, 0, {}, {}, false, 1.f, Quality::maximum},
+        {"levels: voice", 0, clean, 480, 0, {}, {}, false, 1.f, Quality::voice},
+        {"levels: voice 24 kHz", 0, clean, 240, 0, {}, {}, false, 1.f, Quality::voice, 24000},
+        {"levels: 44.1 kHz, 512 frames", 0, clean, 512, 0, {}, {}, false, 1.f, Quality::balanced, 44100},
+        {"phone: 24 kHz, jitter and drift", 0, noise(0, 15), 240, 100, {}, {}, false, .3f, Quality::balanced, 24000},
+        {"phone: 44.1 kHz, jitter and drift", 0, noise(0, 15), 512, -100, {}, {}, false, .3f, Quality::balanced, 44100},
         {"phone: 512-sample callbacks", 0, clean, 512},
         {"phone: 1024-sample callbacks", 0, clean, 1024},
         {"PC: audio tick up to 5 ms late", 0, clean, 480, 0,
@@ -424,10 +439,12 @@ int main(int argc, char** argv) {
             failed |= check && (r.micStops || r.micSilentBlocks);
         }
         if (scenario->amplitude > .3f) {
-            std::printf("  peaks: mic %.3f (%llu over), speaker %.3f (%llu over, %llu at 80%%)\n",
+            std::printf("  decoded mic %.3f (%llu over), speaker %.3f (%llu over); output mic %.3f, speaker %.3f (%llu over)\n",
                         r.micPeak, static_cast<unsigned long long>(r.micOver), r.peak,
-                        static_cast<unsigned long long>(r.over), static_cast<unsigned long long>(r.overAt80));
-            failed |= check && minutes > .1 && (r.peak < .9f || r.micPeak < .9f || r.overAt80 != 0);
+                        static_cast<unsigned long long>(r.over), r.micOutputPeak, r.outputPeak,
+                        static_cast<unsigned long long>(r.outputOver));
+            failed |= check && minutes > .1 && (r.outputPeak < .9f || r.micOutputPeak < .9f ||
+                                                r.outputOver != 0 || r.micSilentBlocks != 0);
         }
         if (scenario->name == "network: single 1030 ms stall" && minutes > .12)
             failed |= check && (r.longestWait < 1000 || !r.interruptions);

@@ -160,6 +160,7 @@ class Runtime {
     std::atomic<unsigned> mediaReconnects_{0};
     Session::Clock::time_point nextMediaRecovery_{};
     PeakStats sentLevels_, decodedLevels_, outputLevels_;
+    OutputLimiter limiter_;
     std::atomic<int> actualFrames_{0}, frameChanges_{0}, maxCallbackDelayMs_{0};
     std::int64_t lastCallbackUs_ = 0;
     double lastNetworkLoop_ = 0;

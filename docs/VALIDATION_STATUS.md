@@ -92,6 +92,22 @@ VirtualBox 7.2.22 guest without network or sound card: Windows 11 Enterprise eva
 
 This covers parts of DRV-02, DRV-03 and DRV-05 [install, feed checks, Verifier]. Not covered: the 24-hour Verifier run, sleep/resume, HVCI, every audio format, and ARM64.
 
+## Playback and installer regression checks (January 1, 2027)
+
+Windows x64 Release on SKYTECH, using simulated signals except where specified.
+
+| Check | Observation |
+|---|---|
+| Full-scale stereo sweep in Voice mode | In 30 seconds at 48 kHz, 640 decoded samples exceeded the device limit even after multiplication by 0.8. In the five-minute run the decoder peaked at 1.530. With limiting at full volume, zero output samples exceeded 1.0. |
+| `audio_stress --check --minutes 5` | 32 scenarios within their limits. All six full-scale cases had zero output overshoots in either direction. A 1,030 ms network stall still produced a 1,033 ms gap. The 2% loss case with 25 ms one-way delay had 16 gaps. |
+| Windows capture clock | A one-sample mismatch every 21 ticks failed the previous queue logic. Six simulated minutes per direction now pass with no empty ticks, partial ticks or large trims. |
+| `AudioWire.exe --audio-test` | Checked nonuniform packet conversion at 8, 24, 44.1, 88.2, 96 and 192 kHz, then opened live Windows loopback with microphone injection off. |
+| Driver feed test with simulated kernel | In ten seconds each, matched recording added zero overruns and leaving the writer running after recording stopped added 332. This documents counter behavior, not live microphone loss. |
+| Windows 11 test VM with test signing off | Previous setup returned 0 with the service stopped. Both fresh and upgrade paths in the revised helper returned 1062 and reported Device Manager Code 52. |
+| Same VM with test signing on | Install and upgrade returned 0 with the driver running. Feed probe passed. Final removal returned 0 with Windows audio services running. |
+
+The tests do not establish how a physical phone sounds. Recheck active playback, lock and resume, and the actual speaker or headset route using paired diagnostics.
+
 ## Blocked or not executed
 
 | Gate | Current limitation | What would settle it |
