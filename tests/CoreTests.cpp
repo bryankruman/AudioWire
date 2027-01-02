@@ -4,6 +4,7 @@
 #include "core/Pairing.h"
 #include "core/PhoneAudioRecovery.h"
 #include "core/Probe.h"
+#include "core/RevertGrace.h"
 #include "core/SecureTransport.h"
 #include "core/Session.h"
 #include "core/Transport.h"
@@ -177,6 +178,70 @@ void recoveryTests() {
     recovery.ended(true);
     recovery.becameActive();
     check(recovery.paused(), "media reset needs user action");
+}
+void revertGraceTests() {
+    using namespace std::chrono_literals;
+    const auto t = RevertGrace::Clock::now();
+    // Never connected: never reverts.
+    {
+        RevertGrace grace(8s);
+        check(!grace.update(State::idle, true, t) && !grace.pending(), "idle never reverts");
+        check(!grace.update(State::reconnecting, true, t + 1s) && !grace.pending(),
+              "reconnecting without prior connection does not arm grace");
+        check(!grace.update(State::reconnecting, true, t + 20s), "expired without prior connection");
+        check(!grace.update(State::idle, true, t + 21s), "idle after unconnected reconnect");
+    }
+    // Brief reconnect preserves defaults; subsequent deliberate disconnect reverts immediately.
+    {
+        RevertGrace grace(8s);
+        check(!grace.update(State::connected, true, t), "connected holds defaults");
+        check(!grace.update(State::reconnecting, true, t + 1s) && grace.pending(),
+              "link loss starts grace period instead of immediate revert");
+        check(!grace.update(State::reconnecting, true, t + 8s) && grace.pending(),
+              "still inside grace before deadline");
+        check(!grace.update(State::connected, true, t + 8500ms) && !grace.pending(),
+              "reconnect cancels grace without reverting");
+        check(grace.update(State::idle, true, t + 9s) && !grace.pending(),
+              "deliberate disconnect reverts immediately");
+        check(!grace.update(State::idle, true, t + 10s), "deliberate disconnect reverts only once");
+    }
+    // Real outage reverts once when grace expires.
+    {
+        RevertGrace grace(8s);
+        check(!grace.update(State::connected, true, t), "connected before outage");
+        check(!grace.update(State::reconnecting, true, t + 1s) && grace.pending(), "outage arms grace");
+        check(!grace.update(State::reconnecting, true, t + 8999ms) && grace.pending(),
+              "no early revert before grace elapses");
+        check(grace.update(State::reconnecting, true, t + 9s) && !grace.pending(),
+              "outage reverts once grace expires");
+        check(!grace.update(State::reconnecting, true, t + 20s) && !grace.pending(),
+              "outage does not repeat revert");
+        check(!grace.update(State::idle, true, t + 21s), "idle after already-reverted outage");
+    }
+    // Stopping reconnect mid-grace reverts immediately.
+    {
+        RevertGrace grace(8s);
+        grace.update(State::connected, true, t);
+        check(!grace.update(State::reconnecting, true, t + 1s) && grace.pending(), "mid-grace armed");
+        check(grace.update(State::idle, true, t + 3s) && !grace.pending(),
+              "cancelled reconnect reverts immediately");
+        check(!grace.update(State::idle, true, t + 4s), "cancelled reconnect reverts only once");
+    }
+    // Disabling auto-revert suppresses restoration and cancelling mid-grace disarms deadline.
+    {
+        RevertGrace grace(8s);
+        grace.update(State::connected, true, t);
+        check(!grace.update(State::reconnecting, true, t + 1s) && grace.pending(), "armed before opt-out");
+        check(!grace.update(State::reconnecting, false, t + 2s) && !grace.pending(),
+              "turning off auto-revert cancels grace");
+        check(!grace.update(State::reconnecting, true, t + 20s),
+              "re-enabling auto-revert while disconnected does not spuriously revert");
+        grace.update(State::connected, true, t + 21s);
+        grace.update(State::reconnecting, true, t + 22s);
+        grace.cancel();
+        check(!grace.pending() && !grace.update(State::reconnecting, true, t + 40s),
+              "manual disable cancels pending revert");
+    }
 }
 void controlTests() {
     for (auto c : {Control{ControlKind::mute, 1, {}}, Control{ControlKind::volume, 0.5, {}},
@@ -442,6 +507,7 @@ int main() {
         secureTests();
         sessionTests();
         recoveryTests();
+        revertGraceTests();
         controlTests();
         ringTests();
         captureTests();

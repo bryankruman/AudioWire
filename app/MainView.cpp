@@ -154,22 +154,7 @@ MainView::MainView(Runtime& runtime, AudioPlatform* audio, bool phone)
         runtime_.updateSettings(s);
         dirty_ = true;
     };
-    allSound_.onClick = [this] {
-        if (!audio_)
-            return;
-        const bool enabled = allSound_.getToggleState(), applied = audio_->useAsDefault(enabled) && enabled;
-        allSound_.setToggleState(applied, juce::dontSendNotification);
-        if (enabled && !applied) {
-            localError_ = audio_->status();
-            dirty_ = true;
-        } else if (applied) {
-            localError_.clear();
-            dirty_ = true;
-        }
-        auto s = runtime_.settings();
-        s.allSound = applied;
-        runtime_.updateSettings(s);
-    };
+    allSound_.onClick = [this] { setAllSound(allSound_.getToggleState()); };
     for (auto* toggle : {&autoConnect_, &background_, &aec_, &mix_, &force44100_, &autostart_, &notifications_,
                          &mirror_, &autoRevert_, &priority_})
         toggle->onClick = [this] { saveSettings(); };
@@ -498,8 +483,11 @@ void MainView::layoutPcSetup(const Snapshot& s) {
     if (s.state == State::reconnecting) {
         beginCard();
         auto& r = row();
+        const bool holdingSound = revertGrace_.pending() && runtime_.settings().allSound;
         r.set("Waiting for " + juce::String(s.peer.empty() ? "your iPhone" : s.peer),
-              "It reconnects when AudioWire is open on the iPhone.", Trailing::none, Icon::phone);
+              holdingSound ? "Keeping PC sound ready for a few seconds while it reconnects."
+                           : "It reconnects when AudioWire is open on the iPhone.",
+              Trailing::none, Icon::phone);
         r.setBusy(true);
         addRow(r);
         endCard(18);
@@ -752,7 +740,8 @@ std::string MainView::signature(const Snapshot& s) const {
                     s.connectingTo + '|' + s.peer + '|' + s.error + '|' + localError_ + '|' + code() + '|' +
                     (s.bonjourBlocked ? '1' : '0') + (nowMs() - searchStarted_ > 12000 ? '1' : '0') +
                     std::to_string(static_cast<int>(runtime_.settings().mode));
-    r += '|' + s.reportStatus + '|' + s.receivedAt + (s.canSendDiagnostics ? "Y" : "N");
+    r += '|' + s.reportStatus + '|' + s.receivedAt + (s.canSendDiagnostics ? "Y" : "N") +
+         (revertGrace_.pending() ? "G" : "");
     if (phoneAudioPaused())
         r += "|paused";
     for (const auto& d : s.devices)
@@ -871,12 +860,14 @@ void MainView::timerCallback() {
             ++renewals_;
             runtime_.pairNew();
         }
-        if (connectedBefore_ && !connected && runtime_.settings().autoRevert && audio_) {
+        if (revertGrace_.update(s.state, runtime_.settings().autoRevert, RevertGrace::Clock::now()) && audio_) {
             audio_->useAsDefault(false);
             allSound_.setToggleState(false, juce::dontSendNotification);
             auto settings = runtime_.settings();
-            settings.allSound = false;
-            runtime_.updateSettings(settings);
+            if (settings.allSound) {
+                settings.allSound = false;
+                runtime_.updateSettings(settings);
+            }
         }
         if (connectedBefore_ && !connected)
             renewals_ = 0;
@@ -887,6 +878,25 @@ void MainView::timerCallback() {
         refresh();
     else
         updateLive(s);
+}
+bool MainView::setAllSound(bool enabled) {
+    if (!audio_)
+        return false;
+    const bool applied = audio_->useAsDefault(enabled) && enabled;
+    if (!applied)
+        revertGrace_.cancel();
+    allSound_.setToggleState(applied, juce::dontSendNotification);
+    if (enabled && !applied) {
+        localError_ = audio_->status();
+        dirty_ = true;
+    } else if (applied) {
+        localError_.clear();
+        dirty_ = true;
+    }
+    auto s = runtime_.settings();
+    s.allSound = applied;
+    runtime_.updateSettings(s);
+    return applied;
 }
 void MainView::showPairing() {
     renewals_ = 0;

@@ -2,6 +2,7 @@
 #pragma once
 #include "Runtime.h"
 #include "Ui.h"
+#include "core/RevertGrace.h"
 namespace aw {
 class MainView : public juce::Component, private juce::Timer {
   public:
@@ -23,6 +24,10 @@ class MainView : public juce::Component, private juce::Timer {
     // Brings the PC's pairing code back on screen, renewing it when it has expired.
     void showPairing();
     void preview(Preview, Page, bool dark);
+    bool setAllSound(bool enabled);
+    bool revertGracePending() const {
+        return revertGrace_.pending();
+    }
 
   private:
     using Tone = ui::Text::Tone;
@@ -132,6 +137,7 @@ class MainView : public juce::Component, private juce::Timer {
     int renewals_ = 0;
     double searchStarted_ = 0;
     ScreenInsets insets_;
+    RevertGrace revertGrace_;
     bool dirty_ = true, resetScroll_ = false, loading_ = false, connectedBefore_ = false;
 };
 int renderUi(const juce::File&);
